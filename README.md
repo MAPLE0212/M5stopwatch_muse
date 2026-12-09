@@ -73,10 +73,13 @@ the message. The rim icons, the yellow talk icon (drawn as ♫) included, are
 hidden. The first photo
 after a while takes about 6 s (the camera boots); the next ones take under 1 s.
 
-Holding the talk button for a voice note also takes a photo and sends it with
-the note. "Photo with voice notes" in Settings starts on. With
-`CONFIG_MUSE_REALTIME_VOICE`, holding yellow talks in a call instead, so photos
-only go up when voice notes are chosen in the Sound settings.
+Holding yellow sends a voice note only: with the Grove camera, photos go
+only with the blue double press (the "Photo with voice notes" setting is
+left out).
+
+Live calls (`CONFIG_MUSE_REALTIME_VOICE`) are off in `sdkconfig.ja`: Muse's
+VM answers `POST /voice/realtime` with HTTP 404 for this gadget, so the call
+ends at once ("MUSE DIDN'T TAKE THE CALL"). Holding yellow records a voice note.
 
 The CamS3-5MP's Grove wires are its USB D-/D+, so it needs its own firmware,
 `cams3_grove/`, which turns them into a 2 Mbaud UART. The StopWatch powers it

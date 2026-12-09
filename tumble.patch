@@ -983,6 +983,28 @@ index 0ed3775..0c30ce8 100644
          atomic_store(&s_photo_notes_loaded, true);
      }
      return atomic_load(&s_photo_notes);
+diff --git a/esp32/components/muse/muse_settings_ui.c b/esp32/components/muse/muse_settings_ui.c
+index cec14f6..739c736 100644
+--- a/esp32/components/muse/muse_settings_ui.c
++++ b/esp32/components/muse/muse_settings_ui.c
+@@ -1864,7 +1864,7 @@ static void on_wake_sw(lv_event_t *e)
+ }
+ #endif
+ 
+-#if CONFIG_MUSE_PHOTO_NOTES
++#if CONFIG_MUSE_PHOTO_NOTES && !CONFIG_MUSE_GROVE_CAMERA
+ static void on_photo_sw(lv_event_t *e)
+ {
+     muse_settings_set_photo_notes(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+@@ -2000,7 +2000,7 @@ static void build_sound_page(lv_obj_t *tile)
+     s_wake_sw = switch_row(list, "Wake word", muse_wakeword_enabled(), on_wake_sw);
+     note(list, "Listens for \"Hey Muse\" so you can start a voice note without holding the talk button.");
+ #endif
+-#if CONFIG_MUSE_PHOTO_NOTES
++#if CONFIG_MUSE_PHOTO_NOTES && !CONFIG_MUSE_GROVE_CAMERA   /* the Grove camera: blue double press only */
+     switch_row(list, "Photo with voice notes", muse_settings_photo_notes(), on_photo_sw);
+     note(list, "Holding the talk button also takes a photo, which goes to Muse with your voice note.");
+ #endif
 diff --git a/esp32/components/muse/muse_tumble.c b/esp32/components/muse/muse_tumble.c
 new file mode 100644
 index 0000000..2de63d1
@@ -1848,7 +1870,7 @@ index abfd824..8dde268 100644
          s_last_epaper_pose = mode;
      }
 diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
-index c2e6c38..c02d092 100644
+index c2e6c38..5859804 100644
 --- a/esp32/components/muse/muse_voice.c
 +++ b/esp32/components/muse/muse_voice.c
 @@ -42,6 +42,10 @@
@@ -1872,7 +1894,19 @@ index c2e6c38..c02d092 100644
  static volatile bool s_mp3test;
  static atomic_int s_call_view;
  static atomic_bool s_ptt_call;
-@@ -1081,6 +1088,47 @@ static void go_idle(const char *caption);
+@@ -919,8 +926,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
+         go_live();
+     }
+ #if CONFIG_MUSE_PHOTO_NOTES
+-    /* A photo at the press, for a note the person's press started that goes now. */
+-    muse_photo_note_begin(s_live && !seeded);
++    /* A photo at the press, for a note the person's press started that goes now.
++     * The Grove camera's photos go only with the blue double press. */
++    muse_photo_note_begin(!CONFIG_MUSE_GROVE_CAMERA && s_live && !seeded);
+     const char *photo = muse_photo_note_label();
+     if (photo) {
+         muse_state_set_caption("%s", photo);
+@@ -1081,6 +1089,47 @@ static void go_idle(const char *caption);
   * true if interrupted by a new press. *delivered: the VM has the note.
   * opening: the caption until there's a transcript or reply.
   */
@@ -1920,7 +1954,7 @@ index c2e6c38..c02d092 100644
  static bool hatch_reply(bool *delivered, const char *opening)
  {
      muse_wakeword_set_playback(true);   /* never trigger on Muse's own voice */
-@@ -1095,6 +1143,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1095,6 +1144,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
      char incomplete[sizeof(text)] = "";   /* DONE's reason a reply was cut short (#115) */
      bool done = false, speaking = false, replied = false;
      size_t played = 0;
@@ -1929,7 +1963,7 @@ index c2e6c38..c02d092 100644
      int progress_message = -1;
      int progress_logged = -1;
      float progress = 0;
-@@ -1118,6 +1168,9 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1118,6 +1169,9 @@ static bool hatch_reply(bool *delivered, const char *opening)
                  }
                  break;
              case MUSE_HATCH_EV_REPLY:
@@ -1939,7 +1973,7 @@ index c2e6c38..c02d092 100644
  #if CONFIG_MUSE_REPLY_NOTIFY
                  if (!replied) {
                      /* In place of a vibration motor: flash the screen and,
-@@ -1165,11 +1218,19 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1165,11 +1219,19 @@ static bool hatch_reply(bool *delivered, const char *opening)
          if (n) {
              atomic_store(&s_reply_waiting, false);
              if (!speaking) {
@@ -1959,7 +1993,7 @@ index c2e6c38..c02d092 100644
              muse_audio_write(buf, n);
              last_audio_us = esp_timer_get_time();
              played += n;
-@@ -1219,6 +1280,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1219,6 +1281,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
      muse_wakeword_set_playback(false);
      ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
               (esp_timer_get_time() - t0) / 1e6);
@@ -1972,7 +2006,7 @@ index c2e6c38..c02d092 100644
      if (incomplete[0]) {
          /* A capped reply says so (#115), and the caption stays up. */
          ESP_LOGW(TAG, "muse: %s", incomplete);
-@@ -1310,6 +1377,61 @@ static const char *not_ready_reason(void)
+@@ -1310,6 +1378,61 @@ static const char *not_ready_reason(void)
      }
  }
  
@@ -2034,7 +2068,7 @@ index c2e6c38..c02d092 100644
  static volatile bool s_resting;
  
  /*
-@@ -2594,6 +2716,9 @@ static void voice_task(void *arg)
+@@ -2594,6 +2717,9 @@ static void voice_task(void *arg)
               * reads false while resting, and briefly after a reply until the
               * wake task applies playback off. */
              bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
@@ -2044,7 +2078,7 @@ index c2e6c38..c02d092 100644
                          !muse_wakeword_enabled();
  #if HOLD_NOTES
              /* A press goes first: send_held() leaves it queued and returns
-@@ -2654,6 +2779,22 @@ static void voice_task(void *arg)
+@@ -2654,6 +2780,22 @@ static void voice_task(void *arg)
                  muse_wakeword_set_playback(false);
                  pre_reset();
              }
@@ -2067,7 +2101,7 @@ index c2e6c38..c02d092 100644
              if (s_fail_caption && muse_state_mode(NULL) == MUSE_MODE_IDLE) {
                  /* A turn that failed as Muse went out of reach keeps its
                   * caption until Muse is back. One that failed with Muse
-@@ -2991,6 +3132,14 @@ void muse_voice_request_loopback(void)
+@@ -2991,6 +3133,14 @@ void muse_voice_request_loopback(void)
      muse_state_nudge();
  }
  

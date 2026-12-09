@@ -16,10 +16,10 @@ CONFIG_MUSE_TOUCH_LOOK=y
 # ボタン横のスピーカーと電源のアイコンを出さない（マイクだけ残す）。
 CONFIG_MUSE_HIDE_RIM_HINTS=y
 
-# 通話モード（試験的）：黄ボタンを短く押すと Muse とリアルタイムの音声通話、もう一度押す/青で切る。
-# ボイスメモ方式は返事が文字だけ（声の代わりに無音）なので、Muse の声で話させるためにオン。
-CONFIG_MUSE_REALTIME_VOICE=y
-# Unit CamS3-5MP を Grove につないで、音声メモに写真を付ける（カメラ側は cams3_grove を書き込む）
+# 通話モード（試験的）：黄ボタンで Muse とリアルタイムの音声通話。
+# Muse 側が /voice/realtime を HTTP 404 で断るため（サーバー側でまだ使えない）オフ。黄ボタン長押しは音声メモ。
+# CONFIG_MUSE_REALTIME_VOICE=y
+
+# Unit CamS3-5MP を Grove につなぎ、青ボタン2回押しで写真だけ送る（音声メモには付けない。カメラ側は cams3_grove を書き込む）
 CONFIG_MUSE_GROVE_CAMERA=y
 CONFIG_MUSE_PHOTO_NOTES=y
-CONFIG_MUSE_PHOTO_NOTES_DEFAULT_ON=y
