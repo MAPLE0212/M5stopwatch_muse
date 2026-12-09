@@ -67,8 +67,10 @@ git -C muse-gadget-sdk apply ../tumble.patch
 **Double-press blue** to send just a photo: the StopWatch takes one (with a
 shutter click when the speaker is on), shows it on the screen until Muse's
 reply comes in (then the reply's caption takes over) and sends it to Muse
-with the message "この写真を見て" (look at this photo). It goes up the
-voice-note path, so 0.5 s of silent audio rides along with it. The first photo
+with the message "この写真を説明して" (describe this photo). It goes up the
+voice-note path but with no audio item, so nothing is transcribed in place of
+the message. The rim icons, the yellow talk icon (drawn as ♫) included, are
+hidden. The first photo
 after a while takes about 6 s (the camera boots); the next ones take under 1 s.
 
 Holding the talk button for a voice note also takes a photo and sends it with

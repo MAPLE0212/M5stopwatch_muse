@@ -621,10 +621,10 @@ index 0000000..7ce9dcd
 +}
 +#endif
 diff --git a/esp32/components/muse/muse_chat.h b/esp32/components/muse/muse_chat.h
-index 8d6e9cd..3566c37 100644
+index 8d6e9cd..0be1807 100644
 --- a/esp32/components/muse/muse_chat.h
 +++ b/esp32/components/muse/muse_chat.h
-@@ -102,6 +102,10 @@ void muse_hatch_turn_cancel(void);
+@@ -102,6 +102,14 @@ void muse_hatch_turn_cancel(void);
   */
  #define MUSE_CHAT_PHOTO_MAX (256u * 1024u)
  bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t note);
@@ -632,25 +632,47 @@ index 8d6e9cd..3566c37 100644
 + * in place of an empty one (a photo-only turn asks Muse to look); NULL
 + * clears it. Used once. */
 +void muse_chat_set_note_message(const char *message);
++/* Like muse_chat_set_note_message(), and the note carries no audio: the
++ * request is the message and the photo muse_chat_attach_jpeg() gives it, so
++ * Muse doesn't transcribe silence. The mic is dropped until the end. */
++void muse_chat_set_photo_message(const char *message);
  /* The note muse_hatch_turn_begin() just started (voice task). */
  uint32_t muse_chat_note_id(void);
  
 diff --git a/esp32/components/muse/muse_chat_session.cpp b/esp32/components/muse/muse_chat_session.cpp
-index b0e45c3..341d273 100644
+index b0e45c3..593e7ea 100644
 --- a/esp32/components/muse/muse_chat_session.cpp
 +++ b/esp32/components/muse/muse_chat_session.cpp
-@@ -1570,13 +1570,42 @@ static bool send_note_part(bool last)
+@@ -343,6 +343,7 @@ struct turn_t {
+ #if CONFIG_MUSE_PHOTO_NOTES
+     char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
+     size_t photo_len;
++    bool photo_only;         /* the request is the message and the photo, no audio */
+ #endif
+ };
+ 
+@@ -1570,13 +1571,75 @@ static bool send_note_part(bool last)
   * isn't known until the end, so the WAV header gives the streaming "unknown"
   * size and the server reads to the end of the data.
   */
 +/* muse_chat_set_note_message(): the next note's message, taken by open_note(). */
 +static portMUX_TYPE s_note_msg_mux = portMUX_INITIALIZER_UNLOCKED;
 +static char s_note_msg[96];
++static bool s_note_photo_only;
 +
 +extern "C" void muse_chat_set_note_message(const char *message)
 +{
 +    taskENTER_CRITICAL(&s_note_msg_mux);
 +    strlcpy(s_note_msg, message ? message : "", sizeof(s_note_msg));
++    s_note_photo_only = false;
++    taskEXIT_CRITICAL(&s_note_msg_mux);
++}
++
++extern "C" void muse_chat_set_photo_message(const char *message)
++{
++    taskENTER_CRITICAL(&s_note_msg_mux);
++    strlcpy(s_note_msg, message ? message : "", sizeof(s_note_msg));
++    s_note_photo_only = true;
 +    taskEXIT_CRITICAL(&s_note_msg_mux);
 +}
 +
@@ -667,7 +689,30 @@ index b0e45c3..341d273 100644
 +    taskENTER_CRITICAL(&s_note_msg_mux);
 +    strlcpy(msg, s_note_msg, sizeof(msg));
 +    s_note_msg[0] = '\0';
++    bool photo_only = s_note_photo_only;
++    s_note_photo_only = false;
 +    taskEXIT_CRITICAL(&s_note_msg_mux);
++#if CONFIG_MUSE_PHOTO_NOTES
++    if (photo_only) {
++        /* The audio item's opening becomes the photo's: ...,"items":[{"type":"image",... */
++        static const char items[] = "\"items\":[";
++        char *at = strstr(head, items);
++        if (!at) {
++            return false;
++        }
++        at += sizeof(items) - 1;
++        static const char *const photo_item = MUSE_CHAT_PHOTO_HEAD + 3;   /* past "}, */
++        size_t n = strlen(photo_item);
++        if ((size_t)(at - head) + n >= MUSE_NOTE_HEAD_MAX) {
++            return false;
++        }
++        memcpy(at, photo_item, n + 1);
++        head_len = (size_t)(at - head) + n;
++        s_turn.photo_only = true;
++    }
++#else
++    (void)photo_only;
++#endif
 +    if (msg[0] && !strpbrk(msg, "\"\\")) {
 +        /* "message":"" -> "message":"<msg>" (plain text: no quotes or backslashes) */
 +        static const char empty[] = "\"message\":\"\"";
@@ -684,6 +729,75 @@ index b0e45c3..341d273 100644
      s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
      if (!s_turn.chat_id) {
          return false;
+@@ -1585,6 +1648,13 @@ static bool open_note(void)
+     if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(head), head_len, false)) {
+         return false;
+     }
++#if CONFIG_MUSE_PHOTO_NOTES
++    if (s_turn.photo_only) {
++        s_turn.note_len = 0;
++        ESP_LOGI(TAG, "photo-only note: no audio");
++        return true;
++    }
++#endif
+     muse_hatch_wav_header(s_turn.note, MIC_RATE);
+     s_turn.note_len = MUSE_HATCH_WAV_HEADER;
+     return true;
+@@ -1606,8 +1676,9 @@ static bool send_note_photo(void)
+     size_t len = s_turn.photo_len;
+     s_turn.photo = nullptr;
+     bool cancelled = s_gen.load() != s_turn.gen;
+-    bool ok = cancelled || send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_HEAD),
+-                                     sizeof(MUSE_CHAT_PHOTO_HEAD) - 1, false);
++    size_t head = s_turn.photo_only ? 0 : sizeof(MUSE_CHAT_PHOTO_HEAD) - 1;   /* photo-only: open_note sent it */
++    bool ok = cancelled || !head ||
++              send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_HEAD), head, false);
+     for (size_t off = 0; ok && !cancelled && off < len; off += CHAT_PART) {
+         cancelled = s_gen.load() != s_turn.gen;
+         size_t n = len - off < CHAT_PART ? len - off : CHAT_PART;
+@@ -1620,7 +1691,7 @@ static bool send_note_photo(void)
+         turn_finish();   /* resets the half-sent request */
+         return true;
+     }
+-    s_turn.body_sent += sizeof(MUSE_CHAT_PHOTO_HEAD) - 1 + len + sizeof(MUSE_CHAT_PHOTO_TAIL) - 1;
++    s_turn.body_sent += head + len + sizeof(MUSE_CHAT_PHOTO_TAIL) - 1;
+     return ok && send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_TAIL),
+                            sizeof(MUSE_CHAT_PHOTO_TAIL) - 1, true);
+ }
+@@ -1641,6 +1712,33 @@ static void photo_attach(char *photo, size_t len, uint32_t gen)
+ /* Moves the mic into the note request; on release, sends the rest and waits for the reply. */
+ static bool record_note(void)
+ {
++#if CONFIG_MUSE_PHOTO_NOTES
++    if (s_turn.photo_only) {
++        uint8_t drop[256];
++        while (xStreamBufferReceive(s_in, drop, sizeof(drop), 0)) {
++        }
++        if (!s_turn.end_requested) {
++            return true;
++        }
++        mark(M_RELEASE);
++        if (!s_turn.photo) {
++            turn_fail("NO PHOTO");   /* resets the half-sent request */
++            return true;
++        }
++        if (!send_note_photo()) {
++            return false;
++        }
++        if (s_turn.phase == P_IDLE) {
++            return true;   /* cancelled during the photo */
++        }
++        ESP_LOGI(TAG, "photo note: %u byte request", (unsigned)s_turn.body_sent);
++        mark(M_SENT);
++        s_turn.chat_posted = true;
++        s_turn.chat_us = s_turn.last_event_us = now_us();
++        s_turn.phase = P_WAIT_REPLY;
++        return true;
++    }
++#endif
+     for (;;) {
+         size_t room = NOTE_PART_BYTES - s_turn.note_len;
+         size_t left = NOTE_MAX_BYTES - s_turn.pcm_bytes;
 diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
 index 951b8b3..8ebab05 100644
 --- a/esp32/components/muse/muse_input.c
@@ -1543,7 +1657,7 @@ index 0000000..162b00f
 +}
 +#endif
 diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
-index abfd824..36ae1ce 100644
+index abfd824..8dde268 100644
 --- a/esp32/components/muse/muse_ui.c
 +++ b/esp32/components/muse/muse_ui.c
 @@ -78,6 +78,9 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak_import)
@@ -1634,21 +1748,24 @@ index abfd824..36ae1ce 100644
  static void invalidate_muse(void)
  {
      int size = (int)s_muse_src.header.w;
-@@ -2709,8 +2769,13 @@ static void update_control_hints(muse_mode_t mode)
+@@ -2708,9 +2768,16 @@ static void update_control_hints(muse_mode_t mode)
+     /* Don't obscure settings rows/keyboards with floating physical icons. */
      bool settings = s_tv && lv_tileview_get_tile_active(s_tv) != s_face;   /* Settings or Status */
      settings = settings || muse_passcode_ui_locked_face() || muse_passcode_ui_covering();   /* locked: no key hints */
-     lv_obj_set_flag(s_ptt_hint, LV_OBJ_FLAG_HIDDEN, settings);
 +#if CONFIG_MUSE_HIDE_RIM_HINTS
-+    lv_obj_add_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN);   /* only the mic stays by its key */
++    (void)settings;
++    lv_obj_add_flag(s_ptt_hint, LV_OBJ_FLAG_HIDDEN);   /* no rim icons at all */
++    lv_obj_add_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_add_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN);
 +#else
+     lv_obj_set_flag(s_ptt_hint, LV_OBJ_FLAG_HIDDEN, settings);
      lv_obj_set_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN, settings);
      lv_obj_set_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN, settings);
 +#endif
      static int last_mode = -1;
      if ((int)mode != last_mode) {
          /* Each rim icon in its key's color: yellow talks, blue is the speaker. */
-@@ -3960,6 +4025,49 @@ static void volume_watch(void)
+@@ -3960,6 +4027,49 @@ static void volume_watch(void)
      }
  }
  
@@ -1698,7 +1815,7 @@ index abfd824..36ae1ce 100644
  static void frame_tick_body(void)
  {
  #if CONFIG_MUSE_PIXEL_AVATAR
-@@ -4175,9 +4283,31 @@ static void frame_tick_body(void)
+@@ -4175,9 +4285,31 @@ static void frame_tick_body(void)
  #endif
  #if CONFIG_MUSE_PIXEL_AVATAR
      }
@@ -1731,7 +1848,7 @@ index abfd824..36ae1ce 100644
          s_last_epaper_pose = mode;
      }
 diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
-index c2e6c38..0a088e2 100644
+index c2e6c38..c02d092 100644
 --- a/esp32/components/muse/muse_voice.c
 +++ b/esp32/components/muse/muse_voice.c
 @@ -42,6 +42,10 @@
@@ -1867,7 +1984,7 @@ index c2e6c38..0a088e2 100644
 + * reply comes back like any note's. Returns true if a press interrupted the
 + * reply.
 + */
-+#define PHOTO_MESSAGE "この写真を見て"
++#define PHOTO_MESSAGE "この写真を説明して"
 +static bool photo_turn(void)
 +{
 +    if (!muse_hatch_ready()) {
@@ -1894,7 +2011,7 @@ index c2e6c38..0a088e2 100644
 +        go_idle("写真が撮れませんでした");
 +        return false;
 +    }
-+    muse_chat_set_note_message(PHOTO_MESSAGE);
++    muse_chat_set_photo_message(PHOTO_MESSAGE);
 +    muse_hatch_turn_begin();
 +    uint32_t note = muse_chat_note_id();
 +    static const int16_t silence[MUSE_AUDIO_CHUNK];
