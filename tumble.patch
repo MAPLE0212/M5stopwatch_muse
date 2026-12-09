@@ -1731,20 +1731,21 @@ index abfd824..36ae1ce 100644
          s_last_epaper_pose = mode;
      }
 diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
-index c2e6c38..0ac9473 100644
+index c2e6c38..0a088e2 100644
 --- a/esp32/components/muse/muse_voice.c
 +++ b/esp32/components/muse/muse_voice.c
-@@ -42,6 +42,9 @@
+@@ -42,6 +42,10 @@
  #include "muse_photo_note.h"
  #endif
  #include "muse_settings.h"
 +#if CONFIG_MUSE_GROVE_CAMERA
 +#include "boards/stopwatch_grove_camera.h"
++#include "muse_ui.h"
 +#endif
  #include "muse_motion.h"
  #include "muse_state.h"
  #include "muse_wakeword_glue.h"
-@@ -359,6 +362,9 @@ static volatile bool s_monitor;
+@@ -359,6 +363,9 @@ static volatile bool s_monitor;
  static volatile float s_monitor_db = -100.0f;
  static volatile bool s_chirp;
  static volatile bool s_loopback;
@@ -1754,7 +1755,55 @@ index c2e6c38..0ac9473 100644
  static volatile bool s_mp3test;
  static atomic_int s_call_view;
  static atomic_bool s_ptt_call;
-@@ -1095,6 +1101,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1081,6 +1088,47 @@ static void go_idle(const char *caption);
+  * true if interrupted by a new press. *delivered: the VM has the note.
+  * opening: the caption until there's a transcript or reply.
+  */
++#if CONFIG_MUSE_GROVE_CAMERA
++/* A photo turn's photo stays up until Muse answers, then the reply's
++ * caption takes the screen. */
++static bool s_photo_up;
++static void photo_reply_shown(void)
++{
++    if (s_photo_up) {
++        s_photo_up = false;
++        muse_ui_image_hide();
++    }
++}
++
++/* A camera shutter: two short bursts of filtered noise, the second softer. */
++static void photo_shutter(void)
++{
++    if (!muse_settings_speaker_on() || muse_settings_volume() <= 0) {
++        return;
++    }
++    enum { CLICK = MUSE_AUDIO_RATE * 18 / 1000, GAP = MUSE_AUDIO_RATE * 55 / 1000, N = CLICK + GAP + CLICK * 2 };
++    static int16_t buf[N];
++    uint32_t seed = 0x2545f491;
++    float lp = 0;
++    for (int i = 0; i < N; i++) {
++        int k = i < CLICK ? i : i - CLICK - GAP;
++        int len = i < CLICK ? CLICK : CLICK * 2;
++        float amp = i < CLICK ? 9000.0f : 6000.0f;
++        if (k < 0) {
++            buf[i] = 0;
++            continue;
++        }
++        seed = seed * 1664525u + 1013904223u;
++        float noise = (float)(int32_t)seed / 2147483648.0f;
++        lp += 0.45f * (noise - lp);   /* take the hiss off */
++        float x = (float)k / len;
++        buf[i] = (int16_t)(lp * amp * (1.0f - x) * (1.0f - x) * 2.0f);
++    }
++    muse_audio_write(buf, N);
++    muse_audio_write_end();
++}
++#endif
++
+ static bool hatch_reply(bool *delivered, const char *opening)
+ {
+     muse_wakeword_set_playback(true);   /* never trigger on Muse's own voice */
+@@ -1095,6 +1143,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
      char incomplete[sizeof(text)] = "";   /* DONE's reason a reply was cut short (#115) */
      bool done = false, speaking = false, replied = false;
      size_t played = 0;
@@ -1763,7 +1812,25 @@ index c2e6c38..0ac9473 100644
      int progress_message = -1;
      int progress_logged = -1;
      float progress = 0;
-@@ -1170,6 +1178,11 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1118,6 +1168,9 @@ static bool hatch_reply(bool *delivered, const char *opening)
+                 }
+                 break;
+             case MUSE_HATCH_EV_REPLY:
++#if CONFIG_MUSE_GROVE_CAMERA
++                photo_reply_shown();
++#endif
+ #if CONFIG_MUSE_REPLY_NOTIFY
+                 if (!replied) {
+                     /* In place of a vibration motor: flash the screen and,
+@@ -1165,11 +1218,19 @@ static bool hatch_reply(bool *delivered, const char *opening)
+         if (n) {
+             atomic_store(&s_reply_waiting, false);
+             if (!speaking) {
++#if CONFIG_MUSE_GROVE_CAMERA
++                photo_reply_shown();
++#endif
+                 speaking = true;
+                 muse_state_set_mode(MUSE_MODE_SPEAKING);
                  ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
              }
              muse_state_set_level(muse_audio_level(buf, n));
@@ -1775,7 +1842,7 @@ index c2e6c38..0ac9473 100644
              muse_audio_write(buf, n);
              last_audio_us = esp_timer_get_time();
              played += n;
-@@ -1219,6 +1232,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1219,6 +1280,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
      muse_wakeword_set_playback(false);
      ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
               (esp_timer_get_time() - t0) / 1e6);
@@ -1788,7 +1855,7 @@ index c2e6c38..0ac9473 100644
      if (incomplete[0]) {
          /* A capped reply says so (#115), and the caption stays up. */
          ESP_LOGW(TAG, "muse: %s", incomplete);
-@@ -1310,6 +1329,56 @@ static const char *not_ready_reason(void)
+@@ -1310,6 +1377,61 @@ static const char *not_ready_reason(void)
      }
  }
  
@@ -1816,7 +1883,11 @@ index c2e6c38..0ac9473 100644
 +    const char *error = NULL;
 +    AT("photo: capture");
 +    bool ok = grove_camera_capture(&photo, &error);   /* under 8 s, cold: the watchdog's 30 s has room */
++    if (ok) {
++        photo_shutter();
++    }
 +    grove_camera_done();
++    s_photo_up = ok;
 +    AT("photo: captured");
 +    if (!ok) {
 +        ESP_LOGW(TAG, "photo: %s", error ? error : "capture failed");
@@ -1832,6 +1903,7 @@ index c2e6c38..0ac9473 100644
 +    }
 +    if (!muse_chat_attach_jpeg(photo, strlen(photo), note)) {   /* takes the photo either way */
 +        muse_hatch_turn_cancel();
++        s_photo_up = false;
 +        go_idle("写真を送れませんでした");
 +        return false;
 +    }
@@ -1845,7 +1917,7 @@ index c2e6c38..0ac9473 100644
  static volatile bool s_resting;
  
  /*
-@@ -2594,6 +2663,9 @@ static void voice_task(void *arg)
+@@ -2594,6 +2716,9 @@ static void voice_task(void *arg)
               * reads false while resting, and briefly after a reply until the
               * wake task applies playback off. */
              bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
@@ -1855,7 +1927,7 @@ index c2e6c38..0ac9473 100644
                          !muse_wakeword_enabled();
  #if HOLD_NOTES
              /* A press goes first: send_held() leaves it queued and returns
-@@ -2654,6 +2726,22 @@ static void voice_task(void *arg)
+@@ -2654,6 +2779,22 @@ static void voice_task(void *arg)
                  muse_wakeword_set_playback(false);
                  pre_reset();
              }
@@ -1878,7 +1950,7 @@ index c2e6c38..0ac9473 100644
              if (s_fail_caption && muse_state_mode(NULL) == MUSE_MODE_IDLE) {
                  /* A turn that failed as Muse went out of reach keeps its
                   * caption until Muse is back. One that failed with Muse
-@@ -2991,6 +3079,14 @@ void muse_voice_request_loopback(void)
+@@ -2991,6 +3132,14 @@ void muse_voice_request_loopback(void)
      muse_state_nudge();
  }
  
