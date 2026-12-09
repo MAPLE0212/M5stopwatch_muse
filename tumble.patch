@@ -1,0 +1,1910 @@
+diff --git a/esp32/components/muse/CMakeLists.txt b/esp32/components/muse/CMakeLists.txt
+index fcb1e17..d1fc2d2 100644
+--- a/esp32/components/muse/CMakeLists.txt
++++ b/esp32/components/muse/CMakeLists.txt
+@@ -83,6 +83,9 @@ if(CONFIG_MUSE_ENABLED)
+     if(CONFIG_MUSE_MOTION_GESTURES)
+         list(APPEND srcs "muse_motion.c" "muse_motion_core.c" "boards/qmi8658_motion.c")
+     endif()
++    if(CONFIG_MUSE_TUMBLE)
++        list(APPEND srcs "muse_tumble.c" "muse_tumble_core.c")
++    endif()
+     if(CONFIG_MUSE_BOARD_SENSECAP_WATCHER OR CONFIG_MUSE_LATEST_REPLY)
+         list(APPEND srcs "muse_review.c")
+     endif()
+@@ -258,6 +261,9 @@ if(CONFIG_MUSE_ENABLED)
+         list(APPEND srcs "boards/board_m5stack_stickc_plus2.c")
+     elseif(CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY)
+         list(APPEND srcs "boards/board_m5stack_stopwatch.c" "boards/muse_lcd_bands.c")
++        if(CONFIG_MUSE_GROVE_CAMERA)
++            list(APPEND srcs "boards/stopwatch_grove_camera.c")   # Unit CamS3-5MP on Grove
++        endif()
+         if(CONFIG_CAPABILITIES_REGISTRY)
+             # BMI270 registry/lifecycle adapter; vendor driver is a gated managed dependency.
+             list(APPEND srcs "boards/bmi270_device.c" "boards/imu_events.c")
+diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
+index c0b9d31..eca376e 100644
+--- a/esp32/components/muse/Kconfig
++++ b/esp32/components/muse/Kconfig
+@@ -475,9 +475,26 @@ menu "Muse"
+             memory and preview decoding shares CPU time with voice and Link.
+             Leave disabled to build without camera support.
+ 
++    config MUSE_GROVE_CAMERA
++        bool "StopWatch: Unit CamS3-5MP on the Grove port"
++        depends on MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && SPIRAM
++        default n
++        help
++            Photos with voice notes from a Unit CamS3-5MP on the StopWatch's
++            Grove port. The unit runs cams3_grove (a UART over its Grove
++            D+/D- lines, 2 Mbaud); the board powers it from the Grove 5 V
++            boost while photos are taken and turns it off after a minute.
++
++    config MUSE_PHOTO_NOTES_DEFAULT_ON
++        bool "Photo with voice notes: on until turned off"
++        depends on MUSE_PHOTO_NOTES
++        default n
++        help
++            The Settings switch starts on instead of off.
++
+     config MUSE_PHOTO_NOTES
+         bool "Photo with voice notes"
+-        depends on MUSE_WATCHER_CAMERA && MUSE_HATCH
++        depends on (MUSE_WATCHER_CAMERA || MUSE_GROVE_CAMERA) && MUSE_HATCH
+         default y
+         help
+             Adds "Photo with voice notes" to Settings, off until the person
+@@ -548,6 +565,38 @@ menu "Muse"
+             rarer characters and Korean show as boxes. Takes about 910 KB of
+             flash, against about 1.2 MB.
+ 
++    config MUSE_TUMBLE
++        bool "Tumble the avatar when the gadget is turned over (StopWatch)"
++        depends on MUSE_ENABLED && MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && !MUSE_UI_FREEINK
++        select CAPABILITIES_REGISTRY
++        default n
++        help
++            Turn the gadget upside down (or face down) and back, and the
++            built-in avatar clings to the ceiling upside down, falls
++            spinning, lands on its side and gets back up (about 4 s), after
++            Muse Charm's. Keeps the BMI270 accelerometer on at 25 Hz while
++            the face shows. Works with any muse_pixel.c: the UI rotates and
++            moves its 64x64 cells (muse_tumble_core.c). ">tumble" on the
++            console prints the state, ">tumble.go" plays one.
++
++    config MUSE_HIDE_RIM_HINTS
++        bool "Hide the speaker and power icons by their keys"
++        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
++        default n
++        help
++            Boards with rim controls (the StopWatch) show an icon by each
++            physical key. This keeps only the talk key's mic.
++
++    config MUSE_TOUCH_LOOK
++        bool "The avatar turns to look where the screen is touched"
++        depends on MUSE_ENABLED && !MUSE_UI_FREEINK
++        default n
++        help
++            While a finger is on the screen, the built-in avatar turns its
++            face and eyes toward it, and keeps looking there a moment after
++            it lifts (muse_pose_t's look and look_y; an avatar that ignores
++            them doesn't turn).
++
+     config MUSE_LATIN_FONT
+         bool "Show Vietnamese and other accented letters in captions"
+         depends on MUSE_ENABLED && !MUSE_UI_FREEINK
+diff --git a/esp32/components/muse/boards/board_m5stack_stopwatch.c b/esp32/components/muse/boards/board_m5stack_stopwatch.c
+index 1bba3ea..ec6dce5 100644
+--- a/esp32/components/muse/boards/board_m5stack_stopwatch.c
++++ b/esp32/components/muse/boards/board_m5stack_stopwatch.c
+@@ -54,6 +54,7 @@
+  * M5PM1 user manual (docs/ in M5PM1 be9a545: IRQ Status 1-3, BTN_CFG_1) and
+  * M5Unified's ES8311 notes for the StopWatch (M5Unified.inl).
+  */
++#include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -314,14 +315,29 @@ static esp_err_t pmic_update(uint8_t reg, uint8_t mask, uint8_t bits)
+  * (active high). Keep the USB indicator, but save its current on battery.
+  * Use a checked VIN read, as factory hal_pmic.cpp does; an I2C failure is
+  * not a power-source transition. pmic_update preserves charging and rails. */
++static atomic_bool s_grove_5v;   /* the Grove 5 V boost, wanted on */
++
+ static esp_err_t read_usb_power(bool *usb)
+ {
+     uint8_t b[2];
+     ESP_RETURN_ON_ERROR(reg_read(s_pmic, PMIC_VIN_MV, b, sizeof(b)), TAG, "pmic vin");
+     *usb = (b[0] | b[1] << 8) > 4000;
+-    return pmic_update(PMIC_PWR_CFG, PMIC_PWR_LED, *usb ? PMIC_PWR_LED : 0);
++    /* Rewrites the Grove 5 V bit too, so a race with stopwatch_grove_5v()'s
++     * read-modify-write settles on the wanted state at the next poll. */
++    return pmic_update(PMIC_PWR_CFG, PMIC_PWR_LED | PMIC_PWR_5V_OUT,
++                       (*usb ? PMIC_PWR_LED : 0) | (atomic_load(&s_grove_5v) ? PMIC_PWR_5V_OUT : 0));
+ }
+ 
++#if CONFIG_MUSE_GROVE_CAMERA
++/* The Grove port's 5 V boost, for a unit powered from it (stopwatch_grove_camera.c). */
++esp_err_t stopwatch_grove_5v(bool on)
++{
++    if (!s_pmic) return ESP_ERR_INVALID_STATE;
++    atomic_store(&s_grove_5v, on);
++    return pmic_update(PMIC_PWR_CFG, PMIC_PWR_5V_OUT, on ? PMIC_PWR_5V_OUT : 0);
++}
++#endif
++
+ static int pmic_mv(uint8_t reg)
+ {
+     uint8_t b[2];
+diff --git a/esp32/components/muse/boards/stopwatch_grove_camera.c b/esp32/components/muse/boards/stopwatch_grove_camera.c
+new file mode 100644
+index 0000000..d862e94
+--- /dev/null
++++ b/esp32/components/muse/boards/stopwatch_grove_camera.c
+@@ -0,0 +1,441 @@
++/*
++ * StopWatch + Unit CamS3-5MP over the Grove cable (CONFIG_MUSE_GROVE_CAMERA).
++ *
++ * The CamS3-5MP's Grove carries its USB D-/D+ (G19/G20); the cams3_grove
++ * firmware (this project's root) turns them into a UART after boot. On the
++ * StopWatch the port is GPIO10 (yellow) / GPIO11 (white), per M5Unified's
++ * pin table, and its 5 V is the PMIC's boost, off unless asked for.
++ *
++ *   StopWatch G11 (TX, white) -> CamS3 G19 (RX)
++ *   StopWatch G10 (RX, yellow) <- CamS3 G20 (TX)
++ *
++ * "PING\n" -> "PONG" (camera ready) or "PONX" (its camera failed to start);
++ * "CAP\n"  -> "JPG0" len crc32 JPEG, or "ERR0" 0 0.
++ */
++#include "stopwatch_grove_camera.h"
++
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "driver/gpio.h"
++#include "driver/uart.h"
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_rom_crc.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "mbedtls/base64.h"
++#include "muse_ui.h"
++#include "rom/tjpgd.h"
++#include "sdkconfig.h"
++
++static const char *TAG = "grove_cam";
++
++#define LINK_UART UART_NUM_1
++#define LINK_TX GPIO_NUM_11
++#define LINK_RX GPIO_NUM_10
++#define LINK_BAUD 2000000
++#define RX_BUF 8192
++
++#define BOOT_MS 7000         /* from power-on: the unit's boot and camera start */
++#define READY_MS 1500        /* already on: it answers a ping at once */
++#define PING_EVERY_MS 250
++#define SHOT_MS 3000         /* "CAP" to the header */
++#define JPEG_MAX (192u * 1024u)   /* base64 stays under MUSE_CHAT_PHOTO_MAX */
++/* cams3_grove's preset 1: 640x480, about 85 KB. Its HD default (preset 0) is
++ * about 230 KB, over JPEG_MAX. */
++#define CAM_PRESET "CFG 1"
++#define CFG_MS 4000
++#define IDLE_OFF_US (60LL * 1000 * 1000)
++
++static SemaphoreHandle_t s_lock;
++static bool s_on, s_link;
++static bool s_configured;   /* "CFG" sent since the unit was powered */
++static int64_t s_on_us;
++static esp_timer_handle_t s_off_timer;
++static uint8_t *s_shown;        /* the last photo's JPEG, for grove_camera_done() to show */
++static size_t s_shown_len;
++
++#define SHOW_MS 10000           /* the photo stays on screen this long (or until a tap or a talk) */
++#define JPEG_POOL 3100
++#define MCU_PIXELS (16 * 16)
++
++static bool lock_init(void)
++{
++    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
++    if (!s_lock) {
++        SemaphoreHandle_t m = xSemaphoreCreateMutex();
++        taskENTER_CRITICAL(&mux);
++        if (!s_lock) {
++            s_lock = m;
++            m = NULL;
++        }
++        taskEXIT_CRITICAL(&mux);
++        if (m) vSemaphoreDelete(m);
++    }
++    return s_lock != NULL;
++}
++
++static void link_close(void)
++{
++    if (s_link) {
++        uart_driver_delete(LINK_UART);
++        s_link = false;
++    }
++    gpio_reset_pin(LINK_TX);
++    gpio_reset_pin(LINK_RX);
++}
++
++/* With s_lock held. */
++static void power_off_locked(void)
++{
++    if (!s_on) return;
++    link_close();
++    stopwatch_grove_5v(false);
++    s_on = false;
++    s_configured = false;
++    ESP_LOGI(TAG, "camera unit off");
++}
++
++static void off_timer_cb(void *arg)
++{
++    (void)arg;
++    if (xSemaphoreTake(s_lock, 0) != pdTRUE) {
++        esp_timer_start_once(s_off_timer, IDLE_OFF_US);   /* busy: later */
++        return;
++    }
++    power_off_locked();
++    xSemaphoreGive(s_lock);
++}
++
++/* With s_lock held. */
++static esp_err_t power_on_locked(void)
++{
++    if (s_off_timer) esp_timer_stop(s_off_timer);
++    if (!s_on) {
++        esp_err_t err = stopwatch_grove_5v(true);
++        if (err != ESP_OK) return err;
++        s_on = true;
++        s_on_us = esp_timer_get_time();
++        ESP_LOGI(TAG, "camera unit on (Grove 5 V)");
++    }
++    if (!s_link) {
++        const uart_config_t cfg = {
++            .baud_rate = LINK_BAUD,
++            .data_bits = UART_DATA_8_BITS,
++            .parity = UART_PARITY_DISABLE,
++            .stop_bits = UART_STOP_BITS_1,
++            .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
++            .source_clk = UART_SCLK_DEFAULT,
++        };
++        esp_err_t err = uart_driver_install(LINK_UART, RX_BUF, 0, 0, NULL, 0);
++        if (err == ESP_OK) err = uart_param_config(LINK_UART, &cfg);
++        if (err == ESP_OK) err = uart_set_pin(LINK_UART, LINK_TX, LINK_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
++        if (err != ESP_OK) {
++            uart_driver_delete(LINK_UART);
++            return err;
++        }
++        gpio_set_pull_mode(LINK_RX, GPIO_PULLUP_ONLY);
++        s_link = true;
++    }
++    return ESP_OK;
++}
++
++/* Reads until one of the 4-byte words shows up; returns its index or -1. */
++static int wait_word(const char *const *words, int count, int timeout_ms)
++{
++    char win[4] = { 0 };
++    int64_t end = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
++    while (esp_timer_get_time() < end) {
++        uint8_t c;
++        int ms = (int)((end - esp_timer_get_time()) / 1000);
++        if (uart_read_bytes(LINK_UART, &c, 1, pdMS_TO_TICKS(ms > 0 ? ms : 1)) != 1) continue;
++        memmove(win, win + 1, 3);
++        win[3] = (char)c;
++        for (int i = 0; i < count; i++) {
++            if (!memcmp(win, words[i], 4)) return i;
++        }
++    }
++    return -1;
++}
++
++static bool read_exact(uint8_t *dst, size_t len, int timeout_ms)
++{
++    int64_t end = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
++    size_t got = 0;
++    while (got < len && esp_timer_get_time() < end) {
++        int ms = (int)((end - esp_timer_get_time()) / 1000);
++        int n = uart_read_bytes(LINK_UART, dst + got, len - got, pdMS_TO_TICKS(ms > 0 ? ms : 1));
++        if (n > 0) got += (size_t)n;
++    }
++    return got == len;
++}
++
++static char *to_base64(const uint8_t *jpeg, size_t len)
++{
++    size_t cap = (len + 2) / 3 * 4 + 1, out = 0;
++    char *b64 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (b64 && mbedtls_base64_encode((unsigned char *)b64, cap, &out, jpeg, len) != 0) {
++        free(b64);
++        return NULL;
++    }
++    return b64;
++}
++
++/* With s_lock held and the link up. */
++static bool capture_locked(char **jpeg_base64, const char **error)
++{
++    /* Ready? A unit just powered takes a couple of seconds to boot. */
++    int64_t since_on_ms = (esp_timer_get_time() - s_on_us) / 1000;
++    int budget = since_on_ms < BOOT_MS ? (int)(BOOT_MS - since_on_ms) + READY_MS : READY_MS;
++    static const char *const pong[] = { "PONG", "PONX" };
++    int ready = -1;
++    int64_t end = esp_timer_get_time() + (int64_t)budget * 1000;
++    while (ready < 0 && esp_timer_get_time() < end) {
++        uart_flush_input(LINK_UART);
++        uart_write_bytes(LINK_UART, "\nPING\n", 6);
++        ready = wait_word(pong, 2, PING_EVERY_MS);
++    }
++    if (ready < 0) {
++        *error = "the Grove camera didn't answer (cams3_grove firmware? cable?)";
++        return false;
++    }
++    if (ready == 1) {
++        *error = "the Grove camera's sensor failed to start";
++        return false;
++    }
++
++    if (!s_configured) {
++        static const char *const txt[] = { "TXT0" };
++        uint32_t h[2];
++        char t[200];
++        uart_flush_input(LINK_UART);
++        uart_write_bytes(LINK_UART, "\n" CAM_PRESET "\n", sizeof(CAM_PRESET) + 1);
++        if (wait_word(txt, 1, CFG_MS) == 0 && read_exact((uint8_t *)h, sizeof(h), 200) && h[0] < sizeof(t)
++            && read_exact((uint8_t *)t, h[0], 300)) {
++            ESP_LOGI(TAG, "%.*s", (int)h[0], t);
++            s_configured = true;
++        } else {
++            ESP_LOGW(TAG, "no answer to " CAM_PRESET ", using the unit's default size");
++        }
++    }
++
++    uart_flush_input(LINK_UART);
++    uart_write_bytes(LINK_UART, "\nCAP\n", 5);
++    static const char *const head[] = { "JPG0", "ERR0" };
++    int kind = wait_word(head, 2, SHOT_MS);
++    uint32_t hdr[2];
++    if (kind < 0 || !read_exact((uint8_t *)hdr, sizeof(hdr), 200)) {
++        *error = "the Grove camera sent no photo";
++        return false;
++    }
++    if (kind == 1) {
++        *error = "the Grove camera's capture failed";
++        return false;
++    }
++    uint32_t len = hdr[0], crc = hdr[1];
++    if (len < 4 || len > JPEG_MAX) {
++        ESP_LOGW(TAG, "photo of %u bytes", (unsigned)len);
++        *error = "the Grove camera's photo is too big";
++        return false;
++    }
++    uint8_t *jpeg = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (!jpeg) {
++        *error = "camera memory allocation failed";
++        return false;
++    }
++    int64_t t0 = esp_timer_get_time();
++    /* 2 Mbaud is 200 KB/s; allow twice that and a second. */
++    bool ok = read_exact(jpeg, len, (int)(len / 100) + 1000);
++    if (!ok || esp_rom_crc32_le(0, jpeg, len) != crc || jpeg[0] != 0xFF || jpeg[1] != 0xD8) {
++        free(jpeg);
++        *error = ok ? "the Grove camera's photo arrived damaged" : "the Grove camera's photo was cut short";
++        return false;
++    }
++    ESP_LOGI(TAG, "photo: %u bytes in %lld ms", (unsigned)len, (long long)(esp_timer_get_time() - t0) / 1000);
++    *jpeg_base64 = to_base64(jpeg, len);
++    free(s_shown);   /* kept for grove_camera_done() to show */
++    s_shown = jpeg;
++    s_shown_len = len;
++    if (!*jpeg_base64) {
++        *error = "camera memory allocation failed";
++        return false;
++    }
++    return true;
++}
++
++static bool timer_init(void)
++{
++    if (s_off_timer) return true;
++    const esp_timer_create_args_t args = { .callback = off_timer_cb, .name = "grove_cam_off" };
++    return esp_timer_create(&args, &s_off_timer) == ESP_OK;
++}
++
++/* ---- The photo on the screen, half size (640x480 -> 320x240), centred ---- */
++typedef struct {
++    const uint8_t *data;
++    size_t len, off;
++    int x0, y0, w, h;
++} show_src_t;
++
++static UINT show_read(JDEC *jd, BYTE *buf, UINT n)
++{
++    show_src_t *src = jd->device;
++    size_t left = src->len - src->off;
++    if (n > left) n = left;
++    if (buf && n) memcpy(buf, src->data + src->off, n);
++    src->off += n;
++    return n;
++}
++
++static UINT show_draw(JDEC *jd, void *bitmap, JRECT *rect)
++{
++    show_src_t *src = jd->device;
++    int w = rect->right - rect->left + 1, h = rect->bottom - rect->top + 1;
++    if (w * h > MCU_PIXELS) return 0;
++    uint16_t px[MCU_PIXELS];
++    uint8_t *out = (uint8_t *)px;
++    const uint8_t *rgb = bitmap;
++    for (int i = 0; i < w * h; i++, rgb += 3) {
++        uint16_t p = ((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3);
++        out[2 * i] = p >> 8;   /* high byte first (muse_ui_image_draw) */
++        out[2 * i + 1] = p & 0xFF;
++    }
++    int x = src->x0 + rect->left, y = src->y0 + rect->top;
++    if (x < 0 || y < 0 || x + w > src->w || y + h > src->h) return 1;
++    muse_ui_image_draw(x, y, w, h, px);
++    return 1;
++}
++
++static void show_photo(const uint8_t *jpeg, size_t len)
++{
++    int sw, sh;
++    if (!muse_ui_image_size(&sw, &sh)) return;
++    void *pool = heap_caps_malloc(JPEG_POOL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (!pool) return;
++    show_src_t src = { .data = jpeg, .len = len, .w = sw, .h = sh };
++    JDEC jd = { 0 };   /* the ROM decoder doesn't clear it */
++    if (jd_prepare(&jd, show_read, pool, JPEG_POOL, &src) == JDR_OK) {
++        uint8_t scale = 0;
++        while (scale < 3 && ((jd.width >> scale) > (unsigned)sw * 3 / 4 || (jd.height >> scale) > (unsigned)sh * 3 / 4)) {
++            scale++;   /* fits inside the round panel */
++        }
++        src.x0 = (sw - (int)(jd.width >> scale)) / 2;
++        src.y0 = (sh - (int)(jd.height >> scale)) / 2;
++        if (jd_decomp(&jd, show_draw, scale) == JDR_OK) {
++            muse_ui_image_done();
++            muse_ui_image_hide_after(SHOW_MS);
++        }
++    }
++    free(pool);
++}
++
++void grove_camera_warm(void)
++{
++    if (!lock_init() || !timer_init()) return;
++    xSemaphoreTake(s_lock, portMAX_DELAY);
++    if (power_on_locked() == ESP_OK) {
++        esp_timer_start_once(s_off_timer, IDLE_OFF_US);
++    }
++    xSemaphoreGive(s_lock);
++}
++
++bool grove_camera_capture(char **jpeg_base64, const char **error)
++{
++    if (!jpeg_base64 || !error) return false;
++    *jpeg_base64 = NULL;
++    *error = NULL;
++    if (!lock_init() || !timer_init()) {
++        *error = "camera memory allocation failed";
++        return false;
++    }
++    xSemaphoreTake(s_lock, portMAX_DELAY);
++    bool ok = false;
++    esp_err_t err = power_on_locked();
++    if (err != ESP_OK) {
++        ESP_LOGW(TAG, "power/link: %s", esp_err_to_name(err));
++        *error = "couldn't power the Grove camera";
++    } else {
++        ok = capture_locked(jpeg_base64, error);
++    }
++    xSemaphoreGive(s_lock);
++    return ok;
++}
++
++void grove_camera_done(void)
++{
++    if (s_lock && xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
++        uint8_t *jpeg = s_shown;
++        size_t len = s_shown_len;
++        s_shown = NULL;
++        xSemaphoreGive(s_lock);
++        if (jpeg) {
++            show_photo(jpeg, len);
++            free(jpeg);
++        }
++    }
++    if (s_off_timer) {
++        esp_timer_stop(s_off_timer);
++        esp_timer_start_once(s_off_timer, IDLE_OFF_US);
++    }
++}
++
++/* Console "gcam.cmd LINE": waits for the unit, sends LINE, prints what comes
++ * back (TXT0 as text, JPG0/ERR0 as a summary, anything else as hex). */
++void grove_camera_probe(const char *cmd)
++{
++    if (!lock_init() || !timer_init()) return;
++    xSemaphoreTake(s_lock, portMAX_DELAY);
++    if (power_on_locked() != ESP_OK) {
++        xSemaphoreGive(s_lock);
++        printf("@gcam.cmd power failed\n");
++        return;
++    }
++    static const char *const pong[] = { "PONG", "PONX" };
++    int ready = -1;
++    int64_t end = esp_timer_get_time() + (int64_t)BOOT_MS * 1000;
++    while (ready < 0 && esp_timer_get_time() < end) {
++        uart_flush_input(LINK_UART);
++        uart_write_bytes(LINK_UART, "\nPING\n", 6);
++        ready = wait_word(pong, 2, PING_EVERY_MS);
++    }
++    printf("@gcam.cmd ping: %s\n", ready == 0 ? "PONG" : ready == 1 ? "PONX" : "no answer");
++    uart_flush_input(LINK_UART);
++    uart_write_bytes(LINK_UART, "\n", 1);
++    uart_write_bytes(LINK_UART, cmd, strlen(cmd));
++    uart_write_bytes(LINK_UART, "\n", 1);
++    static const char *const words[] = { "TXT0", "JPG0", "ERR0" };
++    int64_t t0 = esp_timer_get_time();
++    int kind = wait_word(words, 3, 15000);
++    uint32_t hdr[2];
++    if (kind < 0 || !read_exact((uint8_t *)hdr, sizeof(hdr), 300)) {
++        uint8_t buf[32];
++        int n = uart_read_bytes(LINK_UART, buf, sizeof(buf), pdMS_TO_TICKS(100));
++        printf("@gcam.cmd no reply (%d stray bytes)\n", n > 0 ? n : 0);
++    } else if (kind == 0) {
++        uint32_t len = hdr[0] > 8192 ? 8192 : hdr[0];
++        char *t = malloc(len + 1);
++        if (t && read_exact((uint8_t *)t, len, 1000)) {
++            t[len] = 0;
++            printf("@gcam.cmd text (%u bytes, %lld ms):\n%s\n@gcam.cmd end\n", (unsigned)len,
++                   (long long)(esp_timer_get_time() - t0) / 1000, t);
++        } else {
++            printf("@gcam.cmd text cut short\n");
++        }
++        free(t);
++    } else {
++        printf("@gcam.cmd %s len=%u after %lld ms\n", words[kind], (unsigned)hdr[0],
++               (long long)(esp_timer_get_time() - t0) / 1000);
++        if (kind == 1) {   /* drain the JPEG */
++            uint8_t buf[512];
++            int64_t e = esp_timer_get_time() + 3000000;
++            while (esp_timer_get_time() < e && uart_read_bytes(LINK_UART, buf, sizeof(buf), pdMS_TO_TICKS(100)) > 0) {}
++        }
++    }
++    xSemaphoreGive(s_lock);
++    grove_camera_done();
++}
+diff --git a/esp32/components/muse/boards/stopwatch_grove_camera.h b/esp32/components/muse/boards/stopwatch_grove_camera.h
+new file mode 100644
+index 0000000..7ce9dcd
+--- /dev/null
++++ b/esp32/components/muse/boards/stopwatch_grove_camera.h
+@@ -0,0 +1,31 @@
++/*
++ * StopWatch + Unit CamS3-5MP on the Grove port (CONFIG_MUSE_GROVE_CAMERA).
++ * The unit runs cams3_grove (in this project's root) and answers "CAP\n" on a
++ * 2 Mbaud UART with one JPEG. The board powers it from the Grove 5 V boost
++ * while photos are being taken and turns it off after a minute idle.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include "esp_err.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The board's Grove 5 V boost (board_m5stack_stopwatch.c). */
++esp_err_t stopwatch_grove_5v(bool on);
++
++/* A malloc'd base64 JPEG in *jpeg_base64, or false with *error set. */
++bool grove_camera_capture(char **jpeg_base64, const char **error);
++/* After a capture: shows the photo on the screen (10 s, or until a tap or a
++ * talk) and arms the power-off timer. */
++void grove_camera_done(void);
++/* Powers the unit early (the press, before the capture), so it has booted. */
++void grove_camera_warm(void);
++/* Console diagnostics: sends one command line to the unit, prints the reply. */
++void grove_camera_probe(const char *cmd);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/esp32/components/muse/muse_chat.h b/esp32/components/muse/muse_chat.h
+index 8d6e9cd..3566c37 100644
+--- a/esp32/components/muse/muse_chat.h
++++ b/esp32/components/muse/muse_chat.h
+@@ -102,6 +102,10 @@ void muse_hatch_turn_cancel(void);
+  */
+ #define MUSE_CHAT_PHOTO_MAX (256u * 1024u)
+ bool muse_chat_attach_jpeg(char *jpeg_base64, size_t len, uint32_t note);
++/* The message text for the next voice note muse_hatch_turn_begin() starts,
++ * in place of an empty one (a photo-only turn asks Muse to look); NULL
++ * clears it. Used once. */
++void muse_chat_set_note_message(const char *message);
+ /* The note muse_hatch_turn_begin() just started (voice task). */
+ uint32_t muse_chat_note_id(void);
+ 
+diff --git a/esp32/components/muse/muse_chat_session.cpp b/esp32/components/muse/muse_chat_session.cpp
+index b0e45c3..341d273 100644
+--- a/esp32/components/muse/muse_chat_session.cpp
++++ b/esp32/components/muse/muse_chat_session.cpp
+@@ -1570,13 +1570,42 @@ static bool send_note_part(bool last)
+  * isn't known until the end, so the WAV header gives the streaming "unknown"
+  * size and the server reads to the end of the data.
+  */
++/* muse_chat_set_note_message(): the next note's message, taken by open_note(). */
++static portMUX_TYPE s_note_msg_mux = portMUX_INITIALIZER_UNLOCKED;
++static char s_note_msg[96];
++
++extern "C" void muse_chat_set_note_message(const char *message)
++{
++    taskENTER_CRITICAL(&s_note_msg_mux);
++    strlcpy(s_note_msg, message ? message : "", sizeof(s_note_msg));
++    taskEXIT_CRITICAL(&s_note_msg_mux);
++}
++
+ static bool open_note(void)
+ {
+-    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+-    size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
++    char head[MUSE_NOTE_HEAD_MAX + sizeof(s_note_msg)];   /* names the node (muse_chat_priv.h) */
++    size_t head_len = muse_note_head(head, MUSE_NOTE_HEAD_MAX, muse_chat_node_id());
+     if (!head_len) {
+         return false;
+     }
++    char msg[sizeof(s_note_msg)];
++    taskENTER_CRITICAL(&s_note_msg_mux);
++    strlcpy(msg, s_note_msg, sizeof(msg));
++    s_note_msg[0] = '\0';
++    taskEXIT_CRITICAL(&s_note_msg_mux);
++    if (msg[0] && !strpbrk(msg, "\"\\")) {
++        /* "message":"" -> "message":"<msg>" (plain text: no quotes or backslashes) */
++        static const char empty[] = "\"message\":\"\"";
++        char *at = strstr(head, empty);
++        size_t add = strlen(msg);
++        if (at && head_len + add < sizeof(head)) {
++            char *gap = at + sizeof(empty) - 2;   /* the closing quote */
++            memmove(gap + add, gap, head_len - (size_t)(gap - head) + 1);
++            memcpy(gap, msg, add);
++            head_len += add;
++            ESP_LOGI(TAG, "note message: %s", msg);
++        }
++    }
+     s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
+     if (!s_turn.chat_id) {
+         return false;
+diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
+index 951b8b3..8ebab05 100644
+--- a/esp32/components/muse/muse_input.c
++++ b/esp32/components/muse/muse_input.c
+@@ -72,6 +72,14 @@
+ #endif
+ #include "muse_mem.h"
+ #include "muse_motion.h"
++#if CONFIG_MUSE_TUMBLE
++#include "muse_tumble.h"
++#endif
++#if CONFIG_MUSE_GROVE_CAMERA
++#include "boards/stopwatch_grove_camera.h"
++#include "freertos/idf_additions.h"
++#define PHOTO_DOUBLE_US 450000   /* blue pressed twice within this: a photo */
++#endif
+ #if !CONFIG_MUSE_UI_FREEINK
+ #include "muse_home.h"
+ #endif
+@@ -1226,6 +1234,19 @@ static void dedicated_buttons(unsigned ev)
+ #endif
+     if (ev & MUSE_BTN_SPEAKER_PRESS) {
+         muse_state_poke();
++#if CONFIG_MUSE_GROVE_CAMERA
++        /* Two quick presses of blue: a photo to Muse (the Grove camera). The
++         * first press toggled the speaker; the second toggles it back. */
++        static int64_t last_spk_us;
++        int64_t spk_now = esp_timer_get_time();
++        bool second = !muse_state_asleep() && last_spk_us && spk_now - last_spk_us < PHOTO_DOUBLE_US;
++        last_spk_us = second || muse_state_asleep() ? 0 : spk_now;
++        if (second && muse_state_mode(NULL) != MUSE_MODE_OFF) {
++            muse_settings_set_speaker_on(!muse_settings_speaker_on());
++            muse_voice_request_photo();
++            return;
++        }
++#endif
+         if (muse_state_asleep()) {
+             set_asleep(false, muse_board->speaker_button);   /* wake-only press */
+ #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
+@@ -2061,6 +2082,31 @@ static void x25519_selftest_task(void *arg)
+     vTaskDelete(NULL);
+ }
+ 
++#if CONFIG_MUSE_GROVE_CAMERA
++/* Console "gcam": one photo from the Grove camera, logged, not sent. */
++static void gcam_task(void *arg)
++{
++    char *b64 = NULL;
++    const char *err = NULL;
++    int64_t t0 = esp_timer_get_time();
++    bool ok = grove_camera_capture(&b64, &err);
++    grove_camera_done();
++    printf("@gcam {\"ok\":%s,\"b64\":%u,\"ms\":%lld,\"error\":\"%s\"}\n", ok ? "true" : "false",
++           (unsigned)(b64 ? strlen(b64) : 0), (long long)(esp_timer_get_time() - t0) / 1000, err ? err : "");
++    if (b64 && arg) {   /* gcam.dump: the whole photo, for a look on the computer */
++        size_t n = strlen(b64);
++        for (size_t i = 0; i < n; i += 1024) {
++            printf("@gcam.b64 %.1024s\n", b64 + i);
++        }
++        printf("@gcam.b64end\n");
++    } else if (b64) {
++        printf("@gcam.head %.48s\n", b64);
++    }
++    free(b64);
++    vTaskDeleteWithCaps(NULL);
++}
++#endif
++
+ static bool console_command(char *line, bool whole)
+ {
+ #if CONFIG_MUSE_HATCH
+@@ -2412,6 +2458,18 @@ static bool console_command(char *line, bool whole)
+      * set it for every chain at once, live (a change retunes mid-reply, no
+      * click), kept in NVS. Answered "@spk.dsp ..." on the console and on
+      * mg.bench (the Nordic UART mirror, !IN spk.dsp...). */
++    /* Speaker checks from the console: a tone sweep recorded by the mic
++     * (levels in the log), or the short "go" chirp. */
++    if (!strcmp(line, "spk.loopback")) {
++        muse_voice_request_loopback();
++        printf("@spk.loopback started\n");
++        return true;
++    }
++    if (!strcmp(line, "spk.chirp")) {
++        muse_voice_request_chirp();
++        printf("@spk.chirp started\n");
++        return true;
++    }
+     if (!strncmp(line, "spk.dsp", 7)) {
+         float v[4];
+         muse_spk_dsp_cfg_t c;
+@@ -2681,6 +2739,33 @@ static bool console_command(char *line, bool whole)
+         }
+         return true;
+     }
++#if CONFIG_MUSE_GROVE_CAMERA
++    if (!strcmp(line, "photo")) {   /* as blue pressed twice: a photo to Muse */
++        muse_voice_request_photo();
++        return true;
++    }
++    if (!strncmp(line, "gcam.cmd ", 9)) {
++        grove_camera_probe(line + 9);
++        return true;
++    }
++    if (!strcmp(line, "gcam") || !strcmp(line, "gcam.dump")) {
++        if (xTaskCreateWithCaps(gcam_task, "gcam", 8192, line[4] ? (void *)1 : NULL, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
++            printf("@gcam {\"ok\":false,\"error\":\"no task\"}\n");
++        }
++        return true;
++    }
++#endif
++#if CONFIG_MUSE_TUMBLE
++    if (!strcmp(line, "tumble")) {
++        muse_tumble_status();
++        return true;
++    }
++    if (!strcmp(line, "tumble.go") || !strcmp(line, "tumble.right") || !strcmp(line, "tumble.left")) {
++        muse_tumble_go(line[7] == 'r' ? MUSE_TUMBLE_RIGHT : line[7] == 'l' ? MUSE_TUMBLE_LEFT : MUSE_TUMBLE_FLIP);
++        muse_tumble_status();
++        return true;
++    }
++#endif
+ #if CONFIG_MUSE_MOTION_GESTURES
+     if (!strcmp(line, "motion")) {
+         muse_motion_status();
+diff --git a/esp32/components/muse/muse_photo_note.c b/esp32/components/muse/muse_photo_note.c
+index 2d779c4..b26a2d8 100644
+--- a/esp32/components/muse/muse_photo_note.c
++++ b/esp32/components/muse/muse_photo_note.c
+@@ -39,6 +39,10 @@
+ #include "boards/watcher_camera.h"
+ #define capture_base64 watcher_camera_capture
+ #define capture_done watcher_camera_preview_close
++#elif CONFIG_MUSE_GROVE_CAMERA
++#include "boards/stopwatch_grove_camera.h"
++#define capture_base64 grove_camera_capture
++#define capture_done grove_camera_done
+ #endif
+ 
+ static const char *TAG = "muse_photo";
+diff --git a/esp32/components/muse/muse_pixel.h b/esp32/components/muse/muse_pixel.h
+index 1478814..16ea69a 100644
+--- a/esp32/components/muse/muse_pixel.h
++++ b/esp32/components/muse/muse_pixel.h
+@@ -40,6 +40,17 @@ typedef struct {
+     float happy;     /* 0..1 pet reaction */
+     float working;   /* 0 or 1 in THINKING: a call's Muse is busy on work it was asked
+                       * for, nothing playing. A renderer that ignores it shows THINKING. */
++    /* Optional, all 0 normally: set while the avatar tumbles (CONFIG_MUSE_TUMBLE).
++     * A renderer that ignores them still tumbles, just without the pose.
++     * look:  -1..1 turns the face toward the screen's left (-) or right (+).
++     * look_y: -1..1 and the eyes up (-) or down (+). (Also set while the
++     *        screen is touched: CONFIG_MUSE_TOUCH_LOOK.)
++     * reach: 0..1 puts one hand down on the floor, to push up from it.
++     * tilt:  how far the avatar is turned on screen (radians, clockwise), so
++     *        the reaching hand can point down at the floor: in the avatar's
++     *        own frame the floor is the direction (sin tilt, cos tilt). */
++    float look, reach, tilt;
++    float look_y;
+ } muse_pose_t;
+ 
+ /* Accent colour of a mode (for the surrounding UI), as 0xRRGGBB. */
+diff --git a/esp32/components/muse/muse_settings.c b/esp32/components/muse/muse_settings.c
+index 0ed3775..0c30ce8 100644
+--- a/esp32/components/muse/muse_settings.c
++++ b/esp32/components/muse/muse_settings.c
+@@ -705,12 +705,18 @@ void muse_settings_set_wakeword_on(bool on)
+  * compile this file as before. Read from NVS on first use. Default off: the
+  * camera takes photos only once the person turns it on. */
+ static atomic_bool s_photo_notes, s_photo_notes_loaded;
++#if CONFIG_MUSE_PHOTO_NOTES_DEFAULT_ON
++#define MUSE_PHOTO_DEFAULT true
++#else
++#define MUSE_PHOTO_DEFAULT false
++#endif
+ 
+ bool muse_settings_photo_notes(void)
+ {
+     if (!atomic_load(&s_photo_notes_loaded)) {
+         uint8_t b = 0;
+-        atomic_store(&s_photo_notes, nvs_get_u8(s_nvs, "photo_notes", &b) == ESP_OK && b);
++        bool saved = nvs_get_u8(s_nvs, "photo_notes", &b) == ESP_OK;
++        atomic_store(&s_photo_notes, saved ? b != 0 : MUSE_PHOTO_DEFAULT);
+         atomic_store(&s_photo_notes_loaded, true);
+     }
+     return atomic_load(&s_photo_notes);
+diff --git a/esp32/components/muse/muse_tumble.c b/esp32/components/muse/muse_tumble.c
+new file mode 100644
+index 0000000..2de63d1
+--- /dev/null
++++ b/esp32/components/muse/muse_tumble.c
+@@ -0,0 +1,98 @@
++/*
++ * Tumble: the accelerometer side. See muse_tumble.h.
++ */
++#include "muse_tumble.h"
++
++#include <stdatomic.h>
++#include <stdio.h>
++
++#include "capabilities_registry.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++
++static const char *TAG = "muse_tumble";
++
++#define ACCEL_HZ 25
++#define RETRY_MS 2000        /* the IMU isn't up yet, or failed to start */
++#define STALE_MS 1500        /* no fresh sample this long: start it again (another
++                              * user's stop, or a failed first start, turns it off) */
++
++static muse_tumble_core_t s_core;
++static const capability_t *s_accel;
++static bool s_started, s_inited;
++static uint32_t s_next_try, s_last_ok, s_restarts;
++static muse_tumble_state_t s_logged = MUSE_TUMBLE_IDLE;
++static atomic_int s_go = -1;   /* a kind to play, from the console */
++
++static void start_accel(uint32_t now)
++{
++    if ((int32_t)(now - s_next_try) < 0) {
++        return;
++    }
++    s_next_try = now + RETRY_MS;
++    if (!s_accel) {
++        s_accel = capabilities_registry_find("accel");
++    }
++    if (s_accel && s_accel->start && s_accel->read && s_accel->start(s_accel, ACCEL_HZ) == 0) {
++        if (!s_started) {
++            ESP_LOGI(TAG, "accelerometer on at %d Hz: turn the gadget over and back to tumble", ACCEL_HZ);
++        }
++        s_started = true;
++        s_last_ok = now;
++    }
++}
++
++void muse_tumble_tick(uint32_t now)
++{
++    if (!s_inited) {
++        muse_tumble_core_init(&s_core);
++        s_inited = true;
++        s_next_try = now;
++    }
++    int go = atomic_exchange(&s_go, -1);
++    if (go >= 0) {
++        muse_tumble_core_trigger(&s_core, now, (muse_tumble_kind_t)go);
++    }
++    if (!s_started) {
++        start_accel(now);
++    } else {
++        float a[3];
++        if (s_accel->read(s_accel, a) == 3) {
++            muse_tumble_core_sample(&s_core, a[0], a[1], a[2], now);
++            s_last_ok = now;
++        } else if ((uint32_t)(now - s_last_ok) >= STALE_MS && (int32_t)(now - s_next_try) >= 0) {
++            s_restarts++;
++            ESP_LOGW(TAG, "no accelerometer samples for %u ms: starting it again", (unsigned)(now - s_last_ok));
++            start_accel(now);
++        }
++    }
++    if (s_core.state != s_logged) {
++        static const char *const names[] = { "idle", "armed", "playing" };
++        static const char *const kinds[] = { "flip", "right", "left" };
++        ESP_LOGI(TAG, "%s %s (accel %.2f %.2f %.2f, tipped %.0f deg)", names[s_core.state], kinds[s_core.kind], s_core.fx,
++                 s_core.fy, s_core.fz, muse_tumble_tip_deg(&s_core));
++        s_logged = s_core.state;
++    }
++}
++
++bool muse_tumble_pose(uint32_t now, muse_tumble_xf_t *xf)
++{
++    return s_inited && muse_tumble_core_pose(&s_core, now, xf);
++}
++
++void muse_tumble_status(void)
++{
++    static const char *const names[] = { "idle", "armed", "playing" };
++    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
++    printf("@tumble {\"accel\":%s,\"state\":\"%s\",\"g\":[%.2f,%.2f,%.2f],\"age_ms\":%u,"
++           "\"restarts\":%u,\"tip\":%.0f,\"count\":%u}\n",
++           s_started ? "true" : "false", names[s_core.state], s_core.fx, s_core.fy, s_core.fz,
++           (unsigned)(now - s_last_ok), (unsigned)s_restarts, muse_tumble_tip_deg(&s_core),
++           (unsigned)s_core.count);
++    fflush(stdout);
++}
++
++void muse_tumble_go(int kind)
++{
++    atomic_store(&s_go, kind);   /* played on the UI task's next frame */
++}
+diff --git a/esp32/components/muse/muse_tumble.h b/esp32/components/muse/muse_tumble.h
+new file mode 100644
+index 0000000..0bfdee2
+--- /dev/null
++++ b/esp32/components/muse/muse_tumble.h
+@@ -0,0 +1,22 @@
++/*
++ * Tumble (CONFIG_MUSE_TUMBLE): the avatar falls over when the gadget is
++ * turned upside down and back. Reads the board's "accel" device from the
++ * capabilities registry; the pose logic is muse_tumble_core.c.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "sdkconfig.h"
++#include "muse_tumble_core.h"
++
++#if CONFIG_MUSE_TUMBLE
++/* The UI task, once per face frame: reads the accelerometer. */
++void muse_tumble_tick(uint32_t now_ms);
++/* True while turned over or while a tumble plays, with this frame's pose. */
++bool muse_tumble_pose(uint32_t now_ms, muse_tumble_xf_t *xf);
++/* Console: ">tumble" prints the state; ">tumble.go" plays one now (a
++ * muse_tumble_kind_t: ">tumble.right" and ">tumble.left" play the sideways ones). */
++void muse_tumble_status(void);
++void muse_tumble_go(int kind);
++#endif
+diff --git a/esp32/components/muse/muse_tumble_core.c b/esp32/components/muse/muse_tumble_core.c
+new file mode 100644
+index 0000000..c8d071e
+--- /dev/null
++++ b/esp32/components/muse/muse_tumble_core.c
+@@ -0,0 +1,425 @@
++/*
++ * Tumble: the avatar falls over when the gadget is turned upside down.
++ * See muse_tumble_core.h. Plain C, no IDF.
++ */
++#include "muse_tumble_core.h"
++
++#include <math.h>
++#include <string.h>
++
++#define PI_F 3.14159265f
++
++/* Turned over: the screen facing down, or the screen held up and tipped at
++ * least TIP_DEG from upright, either way (upside down is 180). */
++#define INVERTED_Z (-0.75f)
++#define TIP_DEG 60.0f
++/* Back for viewing: held within BACK_DEG of upright, or lying face up. */
++#define BACK_DEG 40.0f
++#define FLIP_DEG 120.0f      /* tipped this far, it's upside down rather than on its side */
++#define UPRIGHT_Z 0.60f
++#define HELD_UP 0.5f         /* g in the screen's plane: it's held up, not lying flat */
++#define ARM_HOLD_MS 150      /* how long it must stay turned over */
++#define PLAY_HOLD_MS 40      /* and back upright, before it tumbles */
++#define FILTER 0.5f          /* low-pass per sample (one per 40 ms frame) */
++/* Turned back, it has already clung on while turned over: it lets go after
++ * only the end of its cling. */
++#define FLIP_SKIP_MS 550
++#define SIDE_SKIP_MS 300
++
++static const muse_tumble_xf_t STANDING = { .scale = 1 };
++
++void muse_tumble_core_init(muse_tumble_core_t *c)
++{
++    memset(c, 0, sizeof(*c));
++    c->state = MUSE_TUMBLE_IDLE;
++    c->last = STANDING;
++    c->shown_kind = -1;
++}
++
++#define BLEND_MS 450   /* from the last pose shown into a new one */
++
++static void blend_from_last(muse_tumble_core_t *c, uint32_t now)
++{
++    c->from = c->last;
++    c->blend_ms = now;
++    c->blending = true;
++}
++
++/* True once cond has held for hold_ms without a break. */
++static bool held(muse_tumble_core_t *c, bool cond, uint32_t now, uint32_t hold_ms)
++{
++    if (!cond) {
++        c->cond = false;
++        return false;
++    }
++    if (!c->cond) {
++        c->cond = true;
++        c->cond_since_ms = now;
++    }
++    return (uint32_t)(now - c->cond_since_ms) >= hold_ms;
++}
++
++float muse_tumble_tip_deg(const muse_tumble_core_t *c)
++{
++    if (c->fx * c->fx + c->fy * c->fy < HELD_UP * HELD_UP) {
++        return -1;
++    }
++    return fabsf(atan2f(c->fx, c->fy)) * (180.0f / PI_F);   /* y is up: upright reads +y */
++}
++
++void muse_tumble_core_sample(muse_tumble_core_t *c, float ax, float ay, float az, uint32_t now)
++{
++    if (!c->have_sample) {
++        c->fx = ax;
++        c->fy = ay;
++        c->fz = az;
++        c->have_sample = true;
++    } else {
++        c->fx += (ax - c->fx) * FILTER;
++        c->fy += (ay - c->fy) * FILTER;
++        c->fz += (az - c->fz) * FILTER;
++    }
++    float tip = muse_tumble_tip_deg(c);
++    bool inverted = c->fz < INVERTED_Z || tip >= TIP_DEG;
++    /* Once upside down, it stays a flip: turning it back passes through
++     * lying on a side. */
++    if (inverted && c->state != MUSE_TUMBLE_PLAYING &&
++        !(c->state == MUSE_TUMBLE_ARMED && c->kind == MUSE_TUMBLE_FLIP)) {
++        /* x reads up, so the edge on the other side is the one it rests on. */
++        c->kind = c->fz < INVERTED_Z || tip >= FLIP_DEG ? MUSE_TUMBLE_FLIP
++                : c->fx < 0 ? MUSE_TUMBLE_RIGHT : MUSE_TUMBLE_LEFT;
++    }
++    /* Held up, its angle says; lying near flat, which way the screen faces. */
++    bool upright = !inverted && (tip >= 0 ? tip <= BACK_DEG : c->fz > UPRIGHT_Z);
++    switch (c->state) {
++    case MUSE_TUMBLE_IDLE:
++        if (held(c, inverted, now, ARM_HOLD_MS)) {
++            c->state = MUSE_TUMBLE_ARMED;
++            c->armed_ms = now;
++            c->shown_kind = -1;   /* its first pose eases in from standing */
++            c->cond = false;
++        }
++        break;
++    case MUSE_TUMBLE_ARMED:
++        if (held(c, upright, now, PLAY_HOLD_MS)) {
++            muse_tumble_core_trigger(c, now, c->kind);
++            c->start_ms = now - (c->kind == MUSE_TUMBLE_FLIP ? FLIP_SKIP_MS : SIDE_SKIP_MS);
++        }
++        break;
++    case MUSE_TUMBLE_PLAYING:
++        break;   /* muse_tumble_core_pose() ends it */
++    }
++}
++
++void muse_tumble_core_trigger(muse_tumble_core_t *c, uint32_t now, muse_tumble_kind_t kind)
++{
++    if (c->state == MUSE_TUMBLE_IDLE) {
++        blend_from_last(c, now);   /* the console's: from standing */
++    }
++    c->kind = kind;
++    c->state = MUSE_TUMBLE_PLAYING;
++    c->start_ms = now;
++    c->cond = false;
++    c->count++;
++}
++
++static float lerpf(float a, float b, float e)
++{
++    return a + (b - a) * e;
++}
++
++/* Ease xf (the new pose) in from c->from while a blend runs. The angle takes
++ * the short way round; a half turn goes the way the gadget was tipped. */
++static void blend(muse_tumble_core_t *c, uint32_t now, muse_tumble_xf_t *xf)
++{
++    if (!c->blending) {
++        return;
++    }
++    uint32_t ms = now - c->blend_ms;
++    if (ms >= BLEND_MS) {
++        c->blending = false;
++        return;
++    }
++    float w = ms / (float)BLEND_MS;
++    float e = w * w * (3 - 2 * w);
++    const muse_tumble_xf_t *f = &c->from;
++    float d = fmodf(xf->angle - f->angle, 2 * PI_F);
++    if (d > PI_F) {
++        d -= 2 * PI_F;
++    } else if (d < -PI_F) {
++        d += 2 * PI_F;
++    }
++    if (fabsf(fabsf(d) - PI_F) < 0.3f) {
++        d = c->fx < 0 ? -fabsf(d) : fabsf(d);   /* x reads up: it falls toward the right if x < 0 */
++    }
++    xf->angle = f->angle + d * e;
++    xf->dx = lerpf(f->dx, xf->dx, e);
++    xf->dy = lerpf(f->dy, xf->dy, e);
++    xf->ceil = lerpf(f->ceil, xf->ceil, e);
++    xf->floor = lerpf(f->floor, xf->floor, e);
++    xf->wall = lerpf(f->wall, xf->wall, e);
++    xf->scale = lerpf(f->scale > 0 ? f->scale : 1, xf->scale > 0 ? xf->scale : 1, e);
++    xf->look = lerpf(f->look, xf->look, e);
++    xf->reach = lerpf(f->reach, xf->reach, e);
++}
++
++bool muse_tumble_core_pose(muse_tumble_core_t *c, uint32_t now, muse_tumble_xf_t *xf)
++{
++    if (c->state == MUSE_TUMBLE_ARMED) {
++        /* Turned over: it clings to the ceiling (or lies against the wall),
++         * standing the right way up for the world, wriggling. It gets
++         * there, and to a new way round, by easing over from the last pose. */
++        if (c->shown_kind != (int)c->kind) {
++            blend_from_last(c, now);
++            c->shown_kind = (int)c->kind;
++        }
++        float e = (uint32_t)(now - c->armed_ms) / 1000.0f;
++        float t = c->kind == MUSE_TUMBLE_FLIP ? fmodf(e, 0.5f) + 0.25f : fmodf(e, 1.0f / 3) + 0.2f;
++        muse_tumble_curve(t, c->kind, xf);
++        blend(c, now, xf);
++        c->last = *xf;
++        return true;
++    }
++    if (c->state != MUSE_TUMBLE_PLAYING) {
++        c->last = STANDING;
++        c->blending = false;
++        return false;
++    }
++    uint32_t ms = now - c->start_ms;
++    if (ms >= muse_tumble_duration_ms(c->kind)) {
++        c->state = MUSE_TUMBLE_IDLE;
++        c->cond = false;
++        c->last = STANDING;
++        c->blending = false;
++        return false;
++    }
++    muse_tumble_curve(ms / 1000.0f, c->kind, xf);
++    blend(c, now, xf);   /* turned back before it had got there */
++    c->last = *xf;
++    return true;
++}
++
++static float clamp01(float v)
++{
++    return v < 0 ? 0 : v > 1 ? 1 : v;
++}
++
++static float ease_out_back(float w)
++{
++    const float c1 = 1.70158f, c3 = c1 + 1.0f;
++    float u = w - 1.0f;
++    return 1.0f + c3 * u * u * u + c1 * u * u;
++}
++
++/*
++ * The timeline (seconds), after the one in Meta's Muse Charm:
++ *   0.00-0.85  clings to the ceiling upside down, kicking
++ *   0.85-1.00  lets go: drops straight down, still upside down
++ *   1.00-1.45  lands on its head and wobbles there
++ *   1.45-2.20  topples over and rolls onto its back, a little past lying flat
++ *   2.20-2.60  lies there, leaning back
++ *   2.60-2.95  turns its face aside, toward the floor
++ *   2.95-3.35  puts that hand down on the floor (the fit lifts it onto it)
++ *   3.35-4.05  pushes itself back up, the hand coming back in
++ *   4.05-4.30  stands still
++ * Angles grow clockwise. muse_tumble_fit keeps it on the floor (or the
++ * ceiling), so rolling pivots on its own outline.
++ */
++#define REST (1.72f * PI_F)   /* lying back, head up and to the left */
++#define REST_DX (-5.0f)
++#define SMALL 0.78f           /* the avatar fills its grid: room to fall in */
++
++static float smooth(float w)
++{
++    w = clamp01(w);
++    return w * w * (3 - 2 * w);
++}
++
++static void flip_curve(float t, muse_tumble_xf_t *xf)
++{
++    float a, dx = 0, dy = 0, on_ceil = 0, on_floor = 1, scale = SMALL, look = 0, reach = 0;
++    const float aside = sinf(REST) < 0 ? -1.0f : 1.0f;   /* the side the floor is on, lying */
++    if (t < 0.85f) {
++        float k = clamp01(t / 0.25f);
++        a = PI_F + 0.08f * sinf(2 * PI_F * 4.0f * t) * k;
++        on_ceil = 1;
++        on_floor = 0;
++    } else if (t < 1.00f) {
++        float u = (t - 0.85f) / 0.15f;
++        a = PI_F;
++        on_floor = u * u;
++        on_ceil = 1 - on_floor;
++    } else if (t < 1.45f) {
++        float v = (t - 1.00f) / 0.45f;
++        a = PI_F + 0.12f * sinf(2 * PI_F * 2.0f * v) * (1 - v);
++        dy = -2.0f * sinf(PI_F * clamp01(v / 0.35f));   /* a small bounce */
++    } else if (t < 2.20f) {
++        float w = (t - 1.45f) / 0.75f;
++        float e = ease_out_back(w * w * (3 - 2 * w) * 0.85f + w * 0.15f);
++        a = PI_F + (REST - PI_F) * e;
++        dx = REST_DX * clamp01(w * 1.5f);
++    } else if (t < 3.35f) {
++        a = REST + 0.03f * sinf(2 * PI_F * 1.2f * (t - 2.20f));
++        dx = REST_DX;
++        look = aside * smooth((t - 2.60f) / 0.35f);
++        reach = smooth((t - 2.95f) / 0.40f);
++    } else if (t < 4.05f) {
++        float w = (t - 3.35f) / 0.70f;
++        float e = smooth(w);
++        a = REST + (2 * PI_F - REST) * e;
++        dx = REST_DX * (1 - e);
++        scale = SMALL + (1 - SMALL) * e;
++        look = aside * (1 - smooth((w - 0.45f) / 0.55f));
++        reach = 1 - smooth((w - 0.35f) / 0.55f);
++    } else {
++        a = 2 * PI_F;
++        scale = 1;
++    }
++    xf->angle = a;
++    xf->dx = dx;
++    xf->dy = dy;
++    xf->ceil = on_ceil;
++    xf->floor = on_floor;
++    xf->wall = 0;
++    xf->scale = scale;
++    xf->look = look;
++    xf->reach = reach;
++}
++
++/*
++ * Tipped onto its right edge (the left mirrors it):
++ *   0.00-0.60  lies against the right wall, feet on it, wriggling
++ *   0.60-0.85  slides down it onto the floor, still on its side
++ *   0.85-1.30  bounces, rolls onto its back away from the wall
++ *   1.30-      the rest of a flip's, from lying there (2.20)
++ */
++#define SIDE_LIE 1.30f
++#define SIDE_SKIP (2.20f - SIDE_LIE)
++#define FLIP_MS 4300
++
++uint32_t muse_tumble_duration_ms(muse_tumble_kind_t kind)
++{
++    return kind == MUSE_TUMBLE_FLIP ? FLIP_MS : FLIP_MS - (uint32_t)(SIDE_SKIP * 1000);
++}
++
++void muse_tumble_curve(float t, muse_tumble_kind_t kind, muse_tumble_xf_t *xf)
++{
++    if (kind == MUSE_TUMBLE_FLIP) {
++        flip_curve(t, xf);
++        return;
++    }
++    if (t >= SIDE_LIE) {
++        flip_curve(t + SIDE_SKIP, xf);
++    } else {
++        const float SIDE = 1.5f * PI_F;   /* head left, feet on the right wall */
++        float a, dx = 0, dy = 0, wall = 1, on_floor = 0;
++        if (t < 0.60f) {
++            a = SIDE + 0.06f * sinf(2 * PI_F * 3.0f * t) * clamp01(t / 0.2f);
++            dy = -6.0f;
++        } else if (t < 0.85f) {
++            float u = (t - 0.60f) / 0.25f;
++            a = SIDE;
++            on_floor = u * u;
++            dy = -6.0f * (1 - on_floor);
++        } else {
++            float v = (t - 0.85f) / 0.45f;
++            float e = smooth(v);
++            a = SIDE + (REST - SIDE) * e + 0.10f * sinf(3 * PI_F * v) * (1 - v);
++            wall = 1 - e;
++            on_floor = 1;
++            dx = REST_DX * e;
++            dy = -2.0f * sinf(PI_F * clamp01(v / 0.35f));
++        }
++        xf->angle = a;
++        xf->dx = dx;
++        xf->dy = dy;
++        xf->ceil = 0;
++        xf->floor = on_floor;
++        xf->wall = wall;
++        xf->scale = SMALL;
++        xf->look = 0;
++        xf->reach = 0;
++    }
++    if (kind == MUSE_TUMBLE_LEFT) {
++        xf->angle = 2 * PI_F - xf->angle;
++        xf->dx = -xf->dx;
++        xf->wall = -xf->wall;
++        xf->look = -xf->look;
++    }
++}
++
++void muse_tumble_fit(const uint16_t *cells, uint16_t bg, muse_tumble_xf_t *xf)
++{
++    if (xf->ceil <= 0 && xf->floor <= 0 && xf->wall == 0) {
++        return;
++    }
++    const int N = MUSE_TUMBLE_CELLS;
++    float sc = xf->scale > 0 ? xf->scale : 1;
++    float cs = cosf(xf->angle) * sc, sn = sinf(xf->angle) * sc;
++    float top = 1e9f, bottom = -1e9f, ground = -1e9f;   /* rotated top and bottom; upright bottom */
++    float left = 1e9f, right = -1e9f;
++    for (int y = 0; y < N; y++) {
++        const uint16_t *row = &cells[y * N];
++        for (int x = 0; x < N; x++) {
++            if (row[x] == bg) {
++                continue;
++            }
++            /* Both of the cell's corners that can be lowest or highest. */
++            for (int c = 0; c < 4; c++) {
++                float u = x + (c & 1) - N / 2, v = y + (c >> 1) - N / 2;
++                float ry = sn * u + cs * v, rx = cs * u - sn * v;
++                left = rx < left ? rx : left;
++                right = rx > right ? rx : right;
++                top = ry < top ? ry : top;
++                bottom = ry > bottom ? ry : bottom;
++                ground = v > ground ? v : ground;
++            }
++        }
++    }
++    if (ground < -1e8f) {
++        return;   /* nothing drawn */
++    }
++    float to_ceil = (-N / 2 + 1) - top;   /* one cell below the top edge */
++    float to_floor = ground - bottom;
++    xf->dy += xf->ceil * to_ceil + xf->floor * to_floor;
++    if (xf->wall > 0) {
++        xf->dx += xf->wall * ((N / 2 - 1) - right);
++    } else if (xf->wall < 0) {
++        xf->dx += -xf->wall * ((-N / 2 + 1) - left);
++    }
++}
++
++void muse_tumble_blit(const uint16_t *cells, uint16_t bg, int size, const muse_tumble_xf_t *xf,
++                      uint16_t *dst, int stride_px, int x0, int x1, int y0, int y1)
++{
++    const int N = MUSE_TUMBLE_CELLS;
++    if (size <= 0) {
++        return;
++    }
++    /* Q16 fixed point. A screen pixel's centre in cells, less the pose's
++     * offset and the grid's centre, rotated back by -angle and unscaled,
++     * plus the centre: the cell it shows. */
++    const int64_t ONE = 1 << 16;
++    float sc = xf->scale > 0 ? xf->scale : 1;
++    int32_t cs = (int32_t)lrintf(cosf(xf->angle) / sc * ONE);
++    int32_t sn = (int32_t)lrintf(sinf(xf->angle) / sc * ONE);
++    int32_t k = (int32_t)(((int64_t)N << 16) / size);               /* cells per screen pixel */
++    int32_t cx = (int32_t)lrintf((N / 2 + xf->dx) * ONE);
++    int32_t cy = (int32_t)lrintf((N / 2 + xf->dy) * ONE);
++    int32_t mid = (N / 2) << 16;
++    int32_t step_u = (int32_t)(((int64_t)cs * k) >> 16);             /* per screen pixel right */
++    int32_t step_v = (int32_t)(((int64_t)-sn * k) >> 16);
++    for (int y = y0; y <= y1; y++, dst += stride_px) {
++        int32_t qy = (int32_t)(((int64_t)(2 * y + 1) * k) >> 1) - cy;
++        int32_t qx = (int32_t)(((int64_t)(2 * x0 + 1) * k) >> 1) - cx;
++        int32_t u = (int32_t)((((int64_t)cs * qx) + ((int64_t)sn * qy)) >> 16) + mid;
++        int32_t v = (int32_t)((((int64_t)-sn * qx) + ((int64_t)cs * qy)) >> 16) + mid;
++        uint16_t *d = dst;
++        for (int x = x0; x <= x1; x++) {
++            int32_t iu = u >> 16, iv = v >> 16;
++            *d++ = ((unsigned)iu < (unsigned)N && (unsigned)iv < (unsigned)N) ? cells[iv * N + iu] : bg;
++            u += step_u;
++            v += step_v;
++        }
++    }
++}
+diff --git a/esp32/components/muse/muse_tumble_core.h b/esp32/components/muse/muse_tumble_core.h
+new file mode 100644
+index 0000000..162b00f
+--- /dev/null
++++ b/esp32/components/muse/muse_tumble_core.h
+@@ -0,0 +1,104 @@
++/*
++ * Tumble: the avatar falls over when the gadget is turned upside down.
++ *
++ * Turn the gadget over (screen face down, upside down, or tipped 60 degrees or
++ * more to either side) and back. Turned over, the avatar clings to the
++ * ceiling upside down for a moment, then drops straight down onto its head,
++ * wobbles, topples over and rolls onto its back, lies there a moment, then
++ * turns its face aside, puts a hand on the floor and pushes itself back up
++ * (about 4 s in all, after Meta's Muse Charm). Tipped onto a side, it lies
++ * against that wall instead, slides down it onto the floor, and gets up the
++ * same way.
++ *
++ * Plain C with no IDF, so it builds on a desktop for previews. The UI feeds
++ * accelerometer samples in the screen's frame (g; x right, y up, z out of
++ * the screen) and draws the avatar's 64x64 cells through muse_tumble_blit()
++ * while a tumble plays. The avatar's own renderer is untouched, so any
++ * muse_pixel.c tumbles.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define MUSE_TUMBLE_CELLS 64          /* the avatar grid, MUSE_PX_W x MUSE_PX_H */
++
++typedef enum {
++    MUSE_TUMBLE_IDLE,      /* upright, nothing to do */
++    MUSE_TUMBLE_ARMED,     /* turned over: tumbles once it's back upright */
++    MUSE_TUMBLE_PLAYING,
++} muse_tumble_state_t;
++
++/* The avatar's pose for one frame: rotated by angle (clockwise on screen,
++ * radians) and scaled by scale (0 is 1) about the grid's centre, then
++ * moved by dx, dy cells. ceil and
++ * floor (0..1) also move it by that much of the shift that puts its top on
++ * the ceiling, or its bottom on the floor it stands on (muse_tumble_fit). */
++typedef struct {
++    float angle, dx, dy;
++    float ceil, floor;
++    float wall;                /* -1..1: that much of the shift onto the left (-) or right (+) wall */
++    float scale;
++    /* For the avatar's own pose (muse_pose_t's look, reach and tilt). */
++    float look, reach;
++} muse_tumble_xf_t;
++
++/* Which way it was turned over, so the avatar falls from the right place. */
++typedef enum {
++    MUSE_TUMBLE_FLIP,      /* upside down or face down: it clings to the ceiling */
++    MUSE_TUMBLE_RIGHT,     /* tipped onto its right edge: it lies against the right wall */
++    MUSE_TUMBLE_LEFT,      /* and the left */
++} muse_tumble_kind_t;
++
++typedef struct {
++    muse_tumble_state_t state;
++    muse_tumble_kind_t kind;   /* ARMED: how it's turned; PLAYING: the one playing */
++    float fx, fy, fz;          /* low-passed acceleration */
++    bool have_sample;
++    uint32_t cond_since_ms;    /* when the condition the state waits for began */
++    bool cond;
++    uint32_t armed_ms;         /* ARMED: since when */
++    /* Moving into a new pose (turned over, or turned another way) eases from
++     * the last one shown instead of jumping. */
++    muse_tumble_xf_t last, from;
++    uint32_t blend_ms;
++    bool blending;
++    int shown_kind;            /* ARMED: the kind the pose last showed, -1 none */
++    uint32_t start_ms;         /* PLAYING: when it started */
++    uint32_t count;            /* tumbles played since boot */
++} muse_tumble_core_t;
++
++
++void muse_tumble_core_init(muse_tumble_core_t *c);
++/* One accelerometer sample (g, screen frame). */
++void muse_tumble_core_sample(muse_tumble_core_t *c, float ax, float ay, float az, uint32_t now_ms);
++/* How far the screen is tipped from upright, 0..180 degrees, or -1 lying flat. */
++float muse_tumble_tip_deg(const muse_tumble_core_t *c);
++/* Start a tumble now, whatever the pose (the console's test). */
++void muse_tumble_core_trigger(muse_tumble_core_t *c, uint32_t now_ms, muse_tumble_kind_t kind);
++/* How long a tumble of that kind plays. */
++uint32_t muse_tumble_duration_ms(muse_tumble_kind_t kind);
++/* True while turned over (clinging on, waiting) or while a tumble plays,
++ * with this frame's pose. Ends the tumble once its time is up. */
++bool muse_tumble_core_pose(muse_tumble_core_t *c, uint32_t now_ms, muse_tumble_xf_t *xf);
++/* The pose t seconds into a tumble of that kind. */
++void muse_tumble_curve(float t, muse_tumble_kind_t kind, muse_tumble_xf_t *xf);
++
++/* Fold ceil, floor and wall into dy and dx for this frame's cells (bg is empty). */
++void muse_tumble_fit(const uint16_t *cells, uint16_t bg, muse_tumble_xf_t *xf);
++
++/*
++ * Draw screen pixels [x0..x1] x [y0..y1] of a size x size canvas: the
++ * 64x64 cells (RGB565, row-major) posed by xf, bg outside them. dst rows
++ * are stride_px apart. Fixed point per pixel; cos/sin per call.
++ */
++void muse_tumble_blit(const uint16_t *cells, uint16_t bg, int size, const muse_tumble_xf_t *xf,
++                      uint16_t *dst, int stride_px, int x0, int x1, int y0, int y1);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index abfd824..36ae1ce 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -78,6 +78,9 @@ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak_import)
+ #else
+ extern uint16_t muse_pixel_cell_rgb565(int x, int y) __attribute__((weak));
+ #endif
++#if CONFIG_MUSE_TUMBLE
++#include "muse_tumble.h"
++#endif
+ #include "muse_passcode.h"
+ #include "muse_passcode_ui.h"
+ #if CONFIG_MUSE_AVATAR_SYNC
+@@ -703,6 +706,12 @@ static bool s_avatar_visible;
+ static uint16_t *s_cells;       /* each cell's colour as last invalidated */
+ static uint16_t *s_cell_row;    /* one screen row of Muse */
+ static bool s_cells_valid;
++#if CONFIG_MUSE_TUMBLE
++/* While Muse tumbles, the frame's cells are drawn turned and moved. */
++static uint16_t *s_tumble_cells;   /* MUSE_PX_W x MUSE_PX_H, this frame's */
++static muse_tumble_xf_t s_tumble_xf;
++static bool s_tumbling;
++#endif
+ 
+ static lv_result_t muse_dec_info(lv_image_decoder_t *dec, lv_image_decoder_dsc_t *dsc, lv_image_header_t *header)
+ {
+@@ -790,6 +799,12 @@ static lv_result_t muse_dec_get_area(lv_image_decoder_t *dec, lv_image_decoder_d
+         }
+     }
+     if (!personal)
++#endif
++#if CONFIG_MUSE_TUMBLE
++    if (s_tumbling && s_tumble_cells) {
++        muse_tumble_blit(s_tumble_cells, s_tumble_cells[0], dsc->header.w, &s_tumble_xf,
++                         (uint16_t *)buf->data, buf->header.stride / sizeof(uint16_t), full->x1, full->x2, y1, y2);
++    } else
+ #endif
+         muse_pixel_scale((uint16_t *)buf->data, buf->header.stride / sizeof(uint16_t), full->x1, full->x2, y1, y2);
+     area->x1 = full->x1;
+@@ -871,6 +886,51 @@ static int32_t rect_cells(const lv_area_t *r)
+     return lv_area_get_width(r) * lv_area_get_height(r);
+ }
+ 
++#if CONFIG_MUSE_TUMBLE
++/* After muse_pixel_render: true while a tumble plays and this frame is drawn
++ * by muse_tumble_blit (the whole canvas is invalidated: it all moves). */
++static bool tumble_frame(bool playing, muse_tumble_xf_t xf)
++{
++    if (!playing) {
++        if (s_tumbling) {
++            s_tumbling = false;
++            s_cells_valid = false;
++            lv_obj_invalidate(s_canvas);
++        }
++        return false;
++    }
++    if (!s_tumble_cells) {
++        s_tumble_cells = heap_caps_malloc(MUSE_PX_W * MUSE_PX_H * sizeof(uint16_t), MUSE_BIG_CAPS);
++        if (!s_tumble_cells) {
++            return false;
++        }
++    }
++    int size = (int)s_muse_src.header.w;
++    if (muse_pixel_cell_rgb565) {
++        for (int cy = 0; cy < MUSE_PX_H; cy++) {
++            for (int cx = 0; cx < MUSE_PX_W; cx++) {
++                s_tumble_cells[cy * MUSE_PX_W + cx] = muse_pixel_cell_rgb565(cx, cy);
++            }
++        }
++    } else if (s_cell_row && size >= MUSE_PX_W) {
++        for (int cy = 0; cy < MUSE_PX_H; cy++) {
++            int32_t y = (2 * cy + 1) * size / (2 * MUSE_PX_H);   /* the cell's middle row */
++            muse_pixel_scale(s_cell_row, size, 0, size - 1, y, y);
++            for (int cx = 0; cx < MUSE_PX_W; cx++) {
++                s_tumble_cells[cy * MUSE_PX_W + cx] = s_cell_row[(2 * cx + 1) * size / (2 * MUSE_PX_W)];
++            }
++        }
++    } else {
++        return false;
++    }
++    muse_tumble_fit(s_tumble_cells, s_tumble_cells[0], &xf);
++    s_tumble_xf = xf;
++    s_tumbling = true;
++    lv_obj_invalidate(s_canvas);
++    return true;
++}
++#endif
++
+ static void invalidate_muse(void)
+ {
+     int size = (int)s_muse_src.header.w;
+@@ -2709,8 +2769,13 @@ static void update_control_hints(muse_mode_t mode)
+     bool settings = s_tv && lv_tileview_get_tile_active(s_tv) != s_face;   /* Settings or Status */
+     settings = settings || muse_passcode_ui_locked_face() || muse_passcode_ui_covering();   /* locked: no key hints */
+     lv_obj_set_flag(s_ptt_hint, LV_OBJ_FLAG_HIDDEN, settings);
++#if CONFIG_MUSE_HIDE_RIM_HINTS
++    lv_obj_add_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN);   /* only the mic stays by its key */
++    lv_obj_add_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN);
++#else
+     lv_obj_set_flag(s_spk_hint, LV_OBJ_FLAG_HIDDEN, settings);
+     lv_obj_set_flag(s_pwr_hint, LV_OBJ_FLAG_HIDDEN, settings);
++#endif
+     static int last_mode = -1;
+     if ((int)mode != last_mode) {
+         /* Each rim icon in its key's color: yellow talks, blue is the speaker. */
+@@ -3960,6 +4025,49 @@ static void volume_watch(void)
+     }
+ }
+ 
++#if CONFIG_MUSE_TOUCH_LOOK
++/* While the screen is touched, the avatar turns toward the finger; it keeps
++ * looking there a moment after it lifts, then turns back. */
++#define LOOK_HOLD_US 1500000
++#define LOOK_RATE 9.0f          /* per second: how quickly it turns */
++#define LOOK_FACE_Y 0.44f       /* the face's middle, down the avatar's grid */
++static void touch_look(muse_pose_t *pose)
++{
++    static float s_x, s_y, s_tx, s_ty;
++    static int64_t s_until, s_last;
++    int64_t now = esp_timer_get_time();
++    float dt = s_last ? (now - s_last) / 1e6f : 0;
++    s_last = now;
++    if (dt > 0.2f) {
++        dt = 0.2f;
++    }
++    if (s_indev && s_canvas && lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED &&
++        !lv_obj_has_flag(s_canvas, LV_OBJ_FLAG_HIDDEN)) {
++        lv_point_t p;
++        lv_area_t a;
++        lv_indev_get_point(s_indev, &p);
++        lv_obj_get_coords(s_canvas, &a);
++        int32_t w = lv_area_get_width(&a), h = lv_area_get_height(&a);
++        if (w > 0 && h > 0) {
++            s_tx = (p.x - (a.x1 + w * 0.5f)) / (w * 0.30f);
++            s_ty = (p.y - (a.y1 + h * LOOK_FACE_Y)) / (h * 0.30f);
++            s_tx = s_tx < -1 ? -1 : s_tx > 1 ? 1 : s_tx;
++            s_ty = s_ty < -1 ? -1 : s_ty > 1 ? 1 : s_ty;
++            s_until = now + LOOK_HOLD_US;
++        }
++    }
++    bool on = now < s_until;
++    float k = dt * LOOK_RATE > 1 ? 1 : dt * LOOK_RATE;
++    s_x += ((on ? s_tx : 0) - s_x) * k;
++    s_y += ((on ? s_ty : 0) - s_y) * k;
++    if (!on && fabsf(s_x) < 0.02f && fabsf(s_y) < 0.02f) {
++        s_x = s_y = 0;   /* back to its own idle glances */
++    }
++    pose->look = s_x;
++    pose->look_y = s_y;
++}
++#endif
++
+ static void frame_tick_body(void)
+ {
+ #if CONFIG_MUSE_PIXEL_AVATAR
+@@ -4175,9 +4283,31 @@ static void frame_tick_body(void)
+ #endif
+ #if CONFIG_MUSE_PIXEL_AVATAR
+     }
++#endif
++#if CONFIG_MUSE_TUMBLE
++    muse_tumble_tick((uint32_t)(esp_timer_get_time() / 1000));
++    if (!render_builtin && s_tumbling) {
++        s_tumbling = false;   /* a personal avatar took the canvas */
++    }
+ #endif
+     if (render_builtin && (!muse_board->epaper || mode != s_last_epaper_pose)) {
++#if CONFIG_MUSE_TOUCH_LOOK
++        touch_look(&pose);
++#endif
++#if CONFIG_MUSE_TUMBLE
++        muse_tumble_xf_t txf;
++        bool tumbling = muse_tumble_pose((uint32_t)(esp_timer_get_time() / 1000), &txf);
++        if (tumbling) {
++            pose.look = txf.look;   /* the avatar's own part: face aside, a hand down */
++            pose.look_y = 0;
++            pose.reach = txf.reach;
++            pose.tilt = txf.angle;
++        }
++#endif
+         muse_pixel_render(&pose);
++#if CONFIG_MUSE_TUMBLE
++        if (!tumble_frame(tumbling, txf))
++#endif
+         invalidate_muse();
+         s_last_epaper_pose = mode;
+     }
+diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
+index c2e6c38..0ac9473 100644
+--- a/esp32/components/muse/muse_voice.c
++++ b/esp32/components/muse/muse_voice.c
+@@ -42,6 +42,9 @@
+ #include "muse_photo_note.h"
+ #endif
+ #include "muse_settings.h"
++#if CONFIG_MUSE_GROVE_CAMERA
++#include "boards/stopwatch_grove_camera.h"
++#endif
+ #include "muse_motion.h"
+ #include "muse_state.h"
+ #include "muse_wakeword_glue.h"
+@@ -359,6 +362,9 @@ static volatile bool s_monitor;
+ static volatile float s_monitor_db = -100.0f;
+ static volatile bool s_chirp;
+ static volatile bool s_loopback;
++#if CONFIG_MUSE_GROVE_CAMERA
++static volatile bool s_photo_req;   /* muse_voice_request_photo(): a photo-only turn when idle */
++#endif
+ static volatile bool s_mp3test;
+ static atomic_int s_call_view;
+ static atomic_bool s_ptt_call;
+@@ -1095,6 +1101,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
+     char incomplete[sizeof(text)] = "";   /* DONE's reason a reply was cut short (#115) */
+     bool done = false, speaking = false, replied = false;
+     size_t played = 0;
++    int reply_peak = 0;
++    double reply_sq = 0;
+     int progress_message = -1;
+     int progress_logged = -1;
+     float progress = 0;
+@@ -1170,6 +1178,11 @@ static bool hatch_reply(bool *delivered, const char *opening)
+                 ESP_LOGI(TAG, "reply audio after %.2fs", (esp_timer_get_time() - t0) / 1e6);
+             }
+             muse_state_set_level(muse_audio_level(buf, n));
++            for (size_t i = 0; i < n; i++) {   /* the reply's own loudness, for the log */
++                int v = buf[i] < 0 ? -buf[i] : buf[i];
++                reply_peak = v > reply_peak ? v : reply_peak;
++                reply_sq += (double)buf[i] * buf[i];
++            }
+             muse_audio_write(buf, n);
+             last_audio_us = esp_timer_get_time();
+             played += n;
+@@ -1219,6 +1232,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
+     muse_wakeword_set_playback(false);
+     ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
+              (esp_timer_get_time() - t0) / 1e6);
++    if (played) {
++        ESP_LOGI(TAG, "muse reply level: rms %.1f dBFS, peak %.1f dBFS, speaker %s vol %d",
++                 10 * log10(reply_sq / played / (32768.0 * 32768.0) + 1e-12),
++                 20 * log10(reply_peak / 32768.0 + 1e-9), muse_settings_speaker_on() ? "on" : "off",
++                 muse_settings_volume());
++    }
+     if (incomplete[0]) {
+         /* A capped reply says so (#115), and the caption stays up. */
+         ESP_LOGW(TAG, "muse: %s", incomplete);
+@@ -1310,6 +1329,56 @@ static const char *not_ready_reason(void)
+     }
+ }
+ 
++#if CONFIG_MUSE_GROVE_CAMERA
++/*
++ * A photo on its own (the StopWatch's blue key pressed twice): the Grove
++ * camera takes one, and it goes to Muse as a voice note of half a second of
++ * silence with the photo and a message asking Muse to look at it, so the
++ * reply comes back like any note's. Returns true if a press interrupted the
++ * reply.
++ */
++#define PHOTO_MESSAGE "この写真を見て"
++static bool photo_turn(void)
++{
++    if (!muse_hatch_ready()) {
++        go_idle(not_ready_reason());
++        return false;
++    }
++    muse_state_set_asleep(false);
++    muse_state_set_own_turn(true);
++    set_mode(MUSE_MODE_THINKING);
++    muse_state_set_progress(0);
++    muse_state_set_caption("%s", "写真を撮っています");
++    char *photo = NULL;
++    const char *error = NULL;
++    AT("photo: capture");
++    bool ok = grove_camera_capture(&photo, &error);   /* under 8 s, cold: the watchdog's 30 s has room */
++    grove_camera_done();
++    AT("photo: captured");
++    if (!ok) {
++        ESP_LOGW(TAG, "photo: %s", error ? error : "capture failed");
++        go_idle("写真が撮れませんでした");
++        return false;
++    }
++    muse_chat_set_note_message(PHOTO_MESSAGE);
++    muse_hatch_turn_begin();
++    uint32_t note = muse_chat_note_id();
++    static const int16_t silence[MUSE_AUDIO_CHUNK];
++    for (size_t n = 0; n < MUSE_AUDIO_RATE / 2; n += MUSE_AUDIO_CHUNK) {
++        muse_hatch_turn_audio_wait(silence, MUSE_AUDIO_CHUNK, 200);
++    }
++    if (!muse_chat_attach_jpeg(photo, strlen(photo), note)) {   /* takes the photo either way */
++        muse_hatch_turn_cancel();
++        go_idle("写真を送れませんでした");
++        return false;
++    }
++    ESP_LOGI(TAG, "photo turn: sending");
++    muse_hatch_turn_end();
++    bool delivered;
++    return hatch_reply(&delivered, "写真を送っています");
++}
++#endif
++
+ static volatile bool s_resting;
+ 
+ /*
+@@ -2594,6 +2663,9 @@ static void voice_task(void *arg)
+              * reads false while resting, and briefly after a reply until the
+              * wake task applies playback off. */
+             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
++#if CONFIG_MUSE_GROVE_CAMERA
++                        !s_photo_req &&
++#endif
+                         !muse_wakeword_enabled();
+ #if HOLD_NOTES
+             /* A press goes first: send_held() leaves it queued and returns
+@@ -2654,6 +2726,22 @@ static void voice_task(void *arg)
+                 muse_wakeword_set_playback(false);
+                 pre_reset();
+             }
++#if CONFIG_MUSE_GROVE_CAMERA
++            muse_input_event_t queued;
++            if (s_photo_req && xQueuePeek(s_queue, &queued, 0) != pdTRUE) {   /* a press goes first */
++                s_photo_req = false;
++                muse_wifi_power(MUSE_WIFI_FULL);
++                claim_audio(true);
++                AT("photo turn");
++                pending_down = photo_turn();
++                pre_reset();
++                if (!pending_down && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
++                    muse_state_make_happy();
++                    go_idle("");
++                }
++                continue;
++            }
++#endif
+             if (s_fail_caption && muse_state_mode(NULL) == MUSE_MODE_IDLE) {
+                 /* A turn that failed as Muse went out of reach keeps its
+                  * caption until Muse is back. One that failed with Muse
+@@ -2991,6 +3079,14 @@ void muse_voice_request_loopback(void)
+     muse_state_nudge();
+ }
+ 
++#if CONFIG_MUSE_GROVE_CAMERA
++void muse_voice_request_photo(void)
++{
++    s_photo_req = true;
++    muse_state_nudge();
++}
++#endif
++
+ void muse_voice_request_mp3test(void)
+ {
+     s_mp3test = true;
+diff --git a/esp32/components/muse/muse_voice.h b/esp32/components/muse/muse_voice.h
+index 6e7b5a7..9d564a9 100644
+--- a/esp32/components/muse/muse_voice.h
++++ b/esp32/components/muse/muse_voice.h
+@@ -79,6 +79,10 @@ void muse_voice_request_chirp(void);
+ 
+ /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
+ void muse_voice_request_loopback(void);
++#if CONFIG_MUSE_GROVE_CAMERA
++/* Takes a photo with the Grove camera and sends it to Muse on its own (when idle). */
++void muse_voice_request_photo(void);
++#endif
+ 
+ /* Bench test: decodes and plays a built-in MP3 reply. */
+ void muse_voice_request_mp3test(void);

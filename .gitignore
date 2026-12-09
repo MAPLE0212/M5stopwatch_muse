@@ -1,0 +1,14 @@
+# The official SDK is a separate clone; our changes are in tumble.patch
+muse-gadget-sdk/
+# Build output and logs
+build/
+cams3_grove/build/
+cams3_grove/sdkconfig
+cams3_grove/sdkconfig.old
+cams3_grove/managed_components/
+cams3_grove/dependencies.lock
+*.log
+muse_app_reply.md
+.DS_Store
+# Separate clone of the reference guide
+m5stack-stopwatch-muse-guide/
