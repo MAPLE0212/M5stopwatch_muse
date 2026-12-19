@@ -1,5 +1,5 @@
 diff --git a/esp32/components/muse/CMakeLists.txt b/esp32/components/muse/CMakeLists.txt
-index fcb1e17..d1fc2d2 100644
+index fcb1e17..30a6b75 100644
 --- a/esp32/components/muse/CMakeLists.txt
 +++ b/esp32/components/muse/CMakeLists.txt
 @@ -83,6 +83,9 @@ if(CONFIG_MUSE_ENABLED)
@@ -12,21 +12,24 @@ index fcb1e17..d1fc2d2 100644
      if(CONFIG_MUSE_BOARD_SENSECAP_WATCHER OR CONFIG_MUSE_LATEST_REPLY)
          list(APPEND srcs "muse_review.c")
      endif()
-@@ -258,6 +261,9 @@ if(CONFIG_MUSE_ENABLED)
+@@ -258,6 +261,12 @@ if(CONFIG_MUSE_ENABLED)
          list(APPEND srcs "boards/board_m5stack_stickc_plus2.c")
      elseif(CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY)
          list(APPEND srcs "boards/board_m5stack_stopwatch.c" "boards/muse_lcd_bands.c")
 +        if(CONFIG_MUSE_GROVE_CAMERA)
 +            list(APPEND srcs "boards/stopwatch_grove_camera.c")   # Unit CamS3-5MP on Grove
 +        endif()
++        if(CONFIG_MUSE_PHOTO_QUEUE)
++            list(APPEND srcs "muse_photo_queue.c" "muse_photo_store.c")
++        endif()
          if(CONFIG_CAPABILITIES_REGISTRY)
              # BMI270 registry/lifecycle adapter; vendor driver is a gated managed dependency.
              list(APPEND srcs "boards/bmi270_device.c" "boards/imu_events.c")
 diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
-index c0b9d31..eca376e 100644
+index c0b9d31..9861a22 100644
 --- a/esp32/components/muse/Kconfig
 +++ b/esp32/components/muse/Kconfig
-@@ -475,9 +475,26 @@ menu "Muse"
+@@ -475,9 +475,37 @@ menu "Muse"
              memory and preview decoding shares CPU time with voice and Link.
              Leave disabled to build without camera support.
  
@@ -39,6 +42,17 @@ index c0b9d31..eca376e 100644
 +            Grove port. The unit runs cams3_grove (a UART over its Grove
 +            D+/D- lines, 2 Mbaud); the board powers it from the Grove 5 V
 +            boost while photos are taken and turns it off after a minute.
++
++    config MUSE_PHOTO_QUEUE
++        bool "Keep photos taken out of Muse's reach, and send them later"
++        depends on MUSE_GROVE_CAMERA && MUSE_PHOTO_NOTES && !MUSE_AVATAR_SYNC && !MUSE_WASM_APPS
++        default n
++        help
++            A photo taken with no Wi-Fi or no Muse, or that didn't get
++            through, is kept in the "files" partition (4 MB, 20 to 45 VGA
++            photos) over restarts, and goes once Muse is back. Not with the
++            avatar sync or apps, which keep their own files there. An unpair
++            or a reset erases the photos.
 +
 +    config MUSE_PHOTO_NOTES_DEFAULT_ON
 +        bool "Photo with voice notes: on until turned off"
@@ -54,7 +68,7 @@ index c0b9d31..eca376e 100644
          default y
          help
              Adds "Photo with voice notes" to Settings, off until the person
-@@ -548,6 +565,38 @@ menu "Muse"
+@@ -548,6 +576,38 @@ menu "Muse"
              rarer characters and Korean show as boxes. Takes about 910 KB of
              flash, against about 1.2 MB.
  
@@ -799,7 +813,7 @@ index b0e45c3..593e7ea 100644
          size_t room = NOTE_PART_BYTES - s_turn.note_len;
          size_t left = NOTE_MAX_BYTES - s_turn.pcm_bytes;
 diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
-index 951b8b3..8ebab05 100644
+index 951b8b3..74a8469 100644
 --- a/esp32/components/muse/muse_input.c
 +++ b/esp32/components/muse/muse_input.c
 @@ -72,6 +72,14 @@
@@ -888,7 +902,7 @@ index 951b8b3..8ebab05 100644
      if (!strncmp(line, "spk.dsp", 7)) {
          float v[4];
          muse_spk_dsp_cfg_t c;
-@@ -2681,6 +2739,33 @@ static bool console_command(char *line, bool whole)
+@@ -2681,6 +2739,39 @@ static bool console_command(char *line, bool whole)
          }
          return true;
      }
@@ -897,6 +911,12 @@ index 951b8b3..8ebab05 100644
 +        muse_voice_request_photo();
 +        return true;
 +    }
++#if CONFIG_MUSE_PHOTO_QUEUE
++    if (!strcmp(line, "photo.save")) {   /* as if Muse were out of reach: saved, then sent like any saved photo */
++        muse_voice_request_photo_saved();
++        return true;
++    }
++#endif
 +    if (!strncmp(line, "gcam.cmd ", 9)) {
 +        grove_camera_probe(line + 9);
 +        return true;
@@ -937,6 +957,538 @@ index 2d779c4..b26a2d8 100644
  #endif
  
  static const char *TAG = "muse_photo";
+diff --git a/esp32/components/muse/muse_photo_queue.c b/esp32/components/muse/muse_photo_queue.c
+new file mode 100644
+index 0000000..52bffdc
+--- /dev/null
++++ b/esp32/components/muse/muse_photo_queue.c
+@@ -0,0 +1,213 @@
++/*
++ * Photos waiting for Muse: the flash and the task. See muse_photo_queue.h.
++ */
++#include "muse_photo_queue.h"
++
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_partition.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "freertos/task.h"
++#include "mbedtls/base64.h"
++
++static const char *TAG = "muse_photo_q";
++
++/* main/owner_data.c: the last owner's files are going, or a forget closed them until the next boot. */
++extern bool owner_data_files_busy(void);
++
++#define STACK 4096
++#define REOPEN_US (60LL * 1000000)   /* after a look that failed */
++
++enum { OP_OPEN, OP_SAVE, OP_LOAD, OP_DROP };
++
++typedef struct {
++    int op;
++    const uint8_t *in;
++    uint32_t len;
++    uint8_t *out;
++    muse_photo_save_t saved;
++    bool ok;
++} job_t;
++
++static muse_photo_store_t s_store;   /* the running task's */
++static job_t s_job;
++static SemaphoreHandle_t s_done;
++static atomic_bool s_busy;           /* a job runs, or is about to */
++static atomic_bool s_open;
++static atomic_int s_count;
++static int64_t s_look_us;            /* the last look through the partition */
++
++static bool flash_read(void *ctx, uint32_t off, void *buf, uint32_t len)
++{
++    return esp_partition_read(ctx, off, buf, len) == ESP_OK;
++}
++
++static bool flash_write(void *ctx, uint32_t off, const void *buf, uint32_t len)
++{
++    return esp_partition_write(ctx, off, buf, len) == ESP_OK;
++}
++
++static bool flash_erase(void *ctx, uint32_t off)
++{
++    bool ok = esp_partition_erase_range(ctx, off, MUSE_PHOTO_SECTOR) == ESP_OK;
++    vTaskDelay(1);   /* the rest of the system runs between sectors */
++    return ok;
++}
++
++static void run(job_t *j)
++{
++    switch (j->op) {
++    case OP_OPEN: {
++        const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
++                                                            ESP_PARTITION_SUBTYPE_DATA_LITTLEFS, "files");
++        if (!p) {
++            ESP_LOGW(TAG, "no \"files\" partition: photos can't be saved");
++            return;
++        }
++        const muse_photo_io_t io = {
++            .ctx = (void *)p, .sectors = p->size / MUSE_PHOTO_SECTOR,
++            .read = flash_read, .write = flash_write, .erase = flash_erase,
++        };
++        j->ok = muse_photo_store_open(&s_store, &io);
++        if (j->ok) {
++            ESP_LOGI(TAG, "%d photo(s) waiting for Muse", s_store.count);
++        } else {
++            ESP_LOGW(TAG, "couldn't read the saved photos");
++        }
++        break;
++    }
++    case OP_SAVE:
++        j->saved = muse_photo_store_add(&s_store, j->in, j->len);
++        break;
++    case OP_LOAD:
++        j->ok = muse_photo_store_read(&s_store, j->out);
++        break;
++    case OP_DROP:
++        j->ok = muse_photo_store_remove(&s_store);
++        break;
++    }
++    atomic_store(&s_count, s_store.count);
++}
++
++static void task(void *arg)
++{
++    (void)arg;
++    /* s_busy went up before this look, and a forget closes the files before it
++     * looks at s_busy: one of the two sees the other. */
++    if (!owner_data_files_busy()) {
++        run(&s_job);
++        if (s_job.op == OP_OPEN) atomic_store(&s_open, s_job.ok);
++    }
++    xSemaphoreGive(s_done);
++    atomic_store(&s_busy, false);
++    vTaskDelete(NULL);
++}
++
++static bool start(job_t job)
++{
++    if (!s_done && !(s_done = xSemaphoreCreateBinary())) return false;
++    xSemaphoreTake(s_done, 0);   /* a look nobody waited for */
++    s_job = job;
++    atomic_store(&s_busy, true);
++    /* An internal stack: PSRAM may be out of reach while flash is written. */
++    if (xTaskCreate(task, "photo_q", STACK, NULL, 4, NULL) != pdPASS) {
++        atomic_store(&s_busy, false);
++        ESP_LOGE(TAG, "no memory for the flash task");
++        return false;
++    }
++    return true;
++}
++
++static void settle(void)
++{
++    while (atomic_load(&s_busy)) vTaskDelay(1);
++}
++
++static bool usable(void)
++{
++    return atomic_load(&s_open) && !owner_data_files_busy();
++}
++
++/* Waits for the job; s_job then has what it found. */
++static bool perform(job_t job)
++{
++    settle();
++    if (!usable() || !start(job)) return false;
++    xSemaphoreTake(s_done, portMAX_DELAY);
++    settle();
++    return true;
++}
++
++static void look(void)
++{
++    if (atomic_load(&s_open) || atomic_load(&s_busy) || owner_data_files_busy()) return;
++    int64_t now = esp_timer_get_time();
++    if (s_look_us && now - s_look_us < REOPEN_US) return;
++    s_look_us = now;
++    (void)start((job_t){ .op = OP_OPEN });
++}
++
++int muse_photo_queue_count(void)
++{
++    look();
++    return usable() ? atomic_load(&s_count) : 0;
++}
++
++muse_photo_save_t muse_photo_queue_save(const char *jpeg_base64)
++{
++    size_t n = strlen(jpeg_base64), cap = n / 4 * 3 + 3, len = 0;
++    uint8_t *jpeg = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (!jpeg) return MUSE_PHOTO_FAILED;
++    muse_photo_save_t saved = MUSE_PHOTO_FAILED;
++    look();
++    if (mbedtls_base64_decode(jpeg, cap, &len, (const unsigned char *)jpeg_base64, n) == 0 &&
++        perform((job_t){ .op = OP_SAVE, .in = jpeg, .len = (uint32_t)len, .saved = MUSE_PHOTO_FAILED })) {
++        saved = s_job.saved;
++    }
++    free(jpeg);
++    ESP_LOGI(TAG, "%s a photo of %u bytes (%d waiting)",
++             saved == MUSE_PHOTO_SAVED ? "saved" : saved == MUSE_PHOTO_FULL ? "no room for" : "couldn't save",
++             (unsigned)len, atomic_load(&s_count));
++    return saved;
++}
++
++char *muse_photo_queue_load(void)
++{
++    settle();
++    uint32_t len = usable() ? muse_photo_store_oldest(&s_store) : 0;
++    if (!len) return NULL;
++    size_t cap = (size_t)(len + 2) / 3 * 4 + 1, out = 0;
++    uint8_t *jpeg = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    char *b64 = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    bool ran = jpeg && b64 && perform((job_t){ .op = OP_LOAD, .out = jpeg });
++    bool ok = ran && s_job.ok;
++    if (ran && !ok && usable()) {
++        ESP_LOGW(TAG, "a saved photo is damaged: removed");
++        muse_photo_queue_drop();
++    }
++    ok = ok && mbedtls_base64_encode((unsigned char *)b64, cap, &out, jpeg, len) == 0;
++    free(jpeg);
++    if (!ok) {
++        free(b64);
++        return NULL;
++    }
++    return b64;
++}
++
++void muse_photo_queue_drop(void)
++{
++    if (perform((job_t){ .op = OP_DROP, .ok = true }) && !s_job.ok) {
++        ESP_LOGW(TAG, "a sent photo wasn't fully erased");
++    }
++}
++
++bool muse_photo_queue_in_use(void)
++{
++    return atomic_load(&s_busy);
++}
+diff --git a/esp32/components/muse/muse_photo_queue.h b/esp32/components/muse/muse_photo_queue.h
+new file mode 100644
+index 0000000..030b748
+--- /dev/null
++++ b/esp32/components/muse/muse_photo_queue.h
+@@ -0,0 +1,39 @@
++/*
++ * Photos taken while Muse is out of reach (CONFIG_MUSE_PHOTO_QUEUE), kept in
++ * the "files" partition until they can go, over restarts and a flat battery.
++ * The voice task takes them, saves them and sends them (muse_voice.c); the
++ * flash work runs on a short-lived task of its own, since the voice task's
++ * stack is in PSRAM. The photos are the owner's: an unpair or a reset erases
++ * them (main/owner_data.c), and they stay closed until the next boot.
++ */
++#pragma once
++
++#include <stdbool.h>
++
++#include "muse_photo_store.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Photos waiting, without waiting for flash: 0 until the first look through
++ * the partition is done, which this starts. Voice task only, as all below
++ * but muse_photo_queue_in_use(). */
++int muse_photo_queue_count(void);
++
++/* Saves a base64 JPEG (about a second). */
++muse_photo_save_t muse_photo_queue_save(const char *jpeg_base64);
++
++/* The oldest photo as a malloc'd base64 JPEG. NULL if there's none, no memory, or it's damaged (then it's removed). */
++char *muse_photo_queue_load(void);
++
++/* Removes the oldest, once Muse has it. */
++void muse_photo_queue_drop(void);
++
++/* True while a photo is being written or read. Any task: owner_data.c leaves
++ * the partition to the next boot's wipe then. */
++bool muse_photo_queue_in_use(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/esp32/components/muse/muse_photo_store.c b/esp32/components/muse/muse_photo_store.c
+new file mode 100644
+index 0000000..b0451c5
+--- /dev/null
++++ b/esp32/components/muse/muse_photo_store.c
+@@ -0,0 +1,188 @@
++/*
++ * Photos waiting to go to Muse, in flash. See muse_photo_store.h.
++ */
++#include "muse_photo_store.h"
++
++#include <string.h>
++
++#define MAGIC 0x31514850u    /* "PHQ1" */
++#define COMMIT 0x4b4f4b4fu   /* "OKOK" */
++#define BLANK 0xffffffffu
++
++typedef struct {
++    uint32_t magic, len, crc, seq;
++    uint32_t check;          /* the CRC of the four above */
++    uint32_t commit;         /* BLANK until the whole photo is in */
++    uint32_t spare[2];
++} head_t;
++
++_Static_assert(sizeof(head_t) == 32, "the record header is 32 bytes");
++
++static uint32_t crc32(uint32_t crc, const void *data, uint32_t len)
++{
++    static const uint32_t t[16] = {
++        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
++        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
++    };
++    const uint8_t *p = data;
++    crc = ~crc;
++    while (len--) {
++        crc ^= *p++;
++        crc = (crc >> 4) ^ t[crc & 15];
++        crc = (crc >> 4) ^ t[crc & 15];
++    }
++    return ~crc;
++}
++
++static uint32_t sectors_for(uint32_t len)
++{
++    return (uint32_t)((sizeof(head_t) + (uint64_t)len + MUSE_PHOTO_SECTOR - 1) / MUSE_PHOTO_SECTOR);
++}
++
++static bool blank(muse_photo_store_t *s, uint32_t sector, bool *is)
++{
++    uint32_t buf[64];
++    *is = false;
++    for (uint32_t off = 0; off < MUSE_PHOTO_SECTOR; off += sizeof(buf)) {
++        if (!s->io.read(s->io.ctx, sector * MUSE_PHOTO_SECTOR + off, buf, sizeof(buf))) return false;
++        for (size_t i = 0; i < sizeof(buf) / sizeof(buf[0]); i++) {
++            if (buf[i] != BLANK) return true;
++        }
++    }
++    *is = true;
++    return true;
++}
++
++static bool make_blank(muse_photo_store_t *s, uint32_t sector)
++{
++    bool is;
++    if (!blank(s, sector, &is)) return false;
++    return is || s->io.erase(s->io.ctx, sector * MUSE_PHOTO_SECTOR);
++}
++
++/* The header's sector last: until then it says what's left to clear. */
++static bool clear(muse_photo_store_t *s, uint32_t start, uint32_t n)
++{
++    bool ok = true;
++    while (n--) ok = make_blank(s, start + n) && ok;
++    return ok;
++}
++
++/* A header the power went during: some of its bits programmed, and nothing after it yet. */
++static bool half_header(const head_t *h)
++{
++    return (h->magic & MAGIC) == MAGIC && h->commit == BLANK && h->spare[0] == BLANK && h->spare[1] == BLANK &&
++           (h->magic & h->len & h->crc & h->seq & h->check) != BLANK;
++}
++
++bool muse_photo_store_open(muse_photo_store_t *s, const muse_photo_io_t *io)
++{
++    memset(s, 0, sizeof(*s));
++    s->io = *io;
++    for (uint32_t at = 0; at < io->sectors;) {
++        head_t h;
++        if (!io->read(io->ctx, at * MUSE_PHOTO_SECTOR, &h, sizeof(h))) return false;
++        if (h.magic != MAGIC || !h.len || h.check != crc32(0, &h, 16) || sectors_for(h.len) > io->sectors - at) {
++            if (half_header(&h)) (void)make_blank(s, at);
++            at++;
++            continue;
++        }
++        uint32_t n = sectors_for(h.len);
++        if (h.commit != COMMIT || s->count == MUSE_PHOTO_MAX) {
++            (void)clear(s, at, n);   /* a save cut short; what stays is cleared when its room is needed */
++        } else {
++            /* In the order they were taken; seq may wrap. */
++            int i = s->count++;
++            for (; i > 0 && (int32_t)(s->recs[i - 1].seq - h.seq) > 0; i--) s->recs[i] = s->recs[i - 1];
++            s->recs[i] = (muse_photo_rec_t){ .start = at, .sectors = n, .len = h.len, .crc = h.crc, .seq = h.seq };
++        }
++        at += n;
++    }
++    if (s->count) {
++        const muse_photo_rec_t *last = &s->recs[s->count - 1];
++        s->head = last->start + last->sectors;
++        s->seq = last->seq + 1;
++    }
++    return true;
++}
++
++/* Where n sectors in one piece fit after the newest, without touching the oldest. */
++static bool place(const muse_photo_store_t *s, uint32_t n, uint32_t *at)
++{
++    uint32_t end = s->io.sectors;
++    if (s->count == MUSE_PHOTO_MAX || n > end) return false;
++    if (!s->count) {
++        *at = end - s->head >= n ? s->head : 0;
++        return true;
++    }
++    uint32_t tail = s->recs[0].start;
++    if (s->head > tail) {
++        if (end - s->head >= n) {
++            *at = s->head;
++            return true;
++        }
++        *at = 0;
++        return tail >= n;
++    }
++    *at = s->head;
++    return tail - s->head >= n;
++}
++
++muse_photo_save_t muse_photo_store_add(muse_photo_store_t *s, const uint8_t *jpeg, uint32_t len)
++{
++    if (!jpeg || !len) return MUSE_PHOTO_FAILED;
++    uint32_t n = sectors_for(len), at;
++    if (!place(s, n, &at)) return MUSE_PHOTO_FULL;
++    for (uint32_t i = 0; i < n; i++) {
++        if (!make_blank(s, at + i)) return MUSE_PHOTO_FAILED;
++    }
++    head_t h;
++    memset(&h, 0xff, sizeof(h));
++    h.magic = MAGIC;
++    h.len = len;
++    h.crc = crc32(0, jpeg, len);
++    h.seq = s->seq;
++    h.check = crc32(0, &h, 16);
++    const uint32_t base = at * MUSE_PHOTO_SECTOR, commit = COMMIT;
++    bool ok = s->io.write(s->io.ctx, base, &h, offsetof(head_t, commit)) &&
++              s->io.write(s->io.ctx, base + sizeof(h), jpeg, len);
++    /* Read back before it counts. */
++    uint32_t crc = 0;
++    uint8_t buf[256];
++    for (uint32_t off = 0; ok && off < len; off += sizeof(buf)) {
++        uint32_t k = len - off < sizeof(buf) ? len - off : sizeof(buf);
++        ok = s->io.read(s->io.ctx, base + sizeof(h) + off, buf, k);
++        crc = crc32(crc, buf, k);
++    }
++    ok = ok && crc == h.crc && s->io.write(s->io.ctx, base + offsetof(head_t, commit), &commit, sizeof(commit));
++    if (!ok) {
++        (void)clear(s, at, n);
++        return MUSE_PHOTO_FAILED;
++    }
++    s->recs[s->count++] = (muse_photo_rec_t){ .start = at, .sectors = n, .len = len, .crc = h.crc, .seq = h.seq };
++    s->head = at + n;
++    s->seq++;
++    return MUSE_PHOTO_SAVED;
++}
++
++uint32_t muse_photo_store_oldest(const muse_photo_store_t *s)
++{
++    return s->count ? s->recs[0].len : 0;
++}
++
++bool muse_photo_store_read(muse_photo_store_t *s, uint8_t *buf)
++{
++    if (!s->count) return false;
++    const muse_photo_rec_t *r = &s->recs[0];
++    return s->io.read(s->io.ctx, r->start * MUSE_PHOTO_SECTOR + sizeof(head_t), buf, r->len) &&
++           crc32(0, buf, r->len) == r->crc;
++}
++
++bool muse_photo_store_remove(muse_photo_store_t *s)
++{
++    if (!s->count) return true;
++    muse_photo_rec_t r = s->recs[0];
++    s->count--;
++    memmove(s->recs, s->recs + 1, (size_t)s->count * sizeof(s->recs[0]));
++    return clear(s, r.start, r.sectors);
++}
+diff --git a/esp32/components/muse/muse_photo_store.h b/esp32/components/muse/muse_photo_store.h
+new file mode 100644
+index 0000000..c50fde3
+--- /dev/null
++++ b/esp32/components/muse/muse_photo_store.h
+@@ -0,0 +1,68 @@
++/*
++ * Photos waiting to go to Muse, in a flash partition: a ring of whole-sector
++ * records, oldest first. Plain C, no IDF (muse_photo_queue.c has the flash
++ * and the task; tests/test_photo_store.py runs this on a fake one).
++ *
++ * A record is a 32-byte header and the JPEG, on a sector boundary and in one
++ * piece. The header's commit word goes in last, so a save cut short by a
++ * power loss is never taken for a photo, and a sent photo's sectors are
++ * erased from the last to the first, so a removal cut short leaves a record
++ * whose CRC fails. With every photo gone, the sectors it used are blank.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define MUSE_PHOTO_SECTOR 4096u
++#define MUSE_PHOTO_MAX 64          /* records kept at once, however small */
++
++typedef struct {
++    void *ctx;
++    uint32_t sectors;
++    bool (*read)(void *ctx, uint32_t off, void *buf, uint32_t len);
++    bool (*write)(void *ctx, uint32_t off, const void *buf, uint32_t len);   /* onto erased flash */
++    bool (*erase)(void *ctx, uint32_t off);                                  /* one sector */
++} muse_photo_io_t;
++
++typedef struct {
++    uint32_t start, sectors;       /* where it is, in sectors */
++    uint32_t len, crc, seq;
++} muse_photo_rec_t;
++
++typedef struct {
++    muse_photo_io_t io;
++    muse_photo_rec_t recs[MUSE_PHOTO_MAX];   /* oldest first */
++    int count;
++    uint32_t head;                 /* the sector after the newest */
++    uint32_t seq;                  /* the next one's */
++} muse_photo_store_t;
++
++typedef enum {
++    MUSE_PHOTO_SAVED,
++    MUSE_PHOTO_FULL,               /* no room: nothing written, the others kept */
++    MUSE_PHOTO_FAILED,             /* a flash error, or not a photo */
++} muse_photo_save_t;
++
++/* Finds the photos already there; a save cut short is cleared away. False on a read error. */
++bool muse_photo_store_open(muse_photo_store_t *s, const muse_photo_io_t *io);
++
++muse_photo_save_t muse_photo_store_add(muse_photo_store_t *s, const uint8_t *jpeg, uint32_t len);
++
++/* The oldest photo's size, 0 if there is none. */
++uint32_t muse_photo_store_oldest(const muse_photo_store_t *s);
++
++/* Reads the oldest into buf (muse_photo_store_oldest() bytes). False if it's damaged: remove it. */
++bool muse_photo_store_read(muse_photo_store_t *s, uint8_t *buf);
++
++/* Removes the oldest. It's off the list either way; false if an erase failed, so it may be back after a restart. */
++bool muse_photo_store_remove(muse_photo_store_t *s);
++
++#ifdef __cplusplus
++}
++#endif
 diff --git a/esp32/components/muse/muse_pixel.h b/esp32/components/muse/muse_pixel.h
 index 1478814..16ea69a 100644
 --- a/esp32/components/muse/muse_pixel.h
@@ -1870,31 +2422,36 @@ index abfd824..8dde268 100644
          s_last_epaper_pose = mode;
      }
 diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
-index c2e6c38..5859804 100644
+index c2e6c38..cb2baab 100644
 --- a/esp32/components/muse/muse_voice.c
 +++ b/esp32/components/muse/muse_voice.c
-@@ -42,6 +42,10 @@
+@@ -42,6 +42,11 @@
  #include "muse_photo_note.h"
  #endif
  #include "muse_settings.h"
 +#if CONFIG_MUSE_GROVE_CAMERA
 +#include "boards/stopwatch_grove_camera.h"
++#include "muse_photo_queue.h"
 +#include "muse_ui.h"
 +#endif
  #include "muse_motion.h"
  #include "muse_state.h"
  #include "muse_wakeword_glue.h"
-@@ -359,6 +363,9 @@ static volatile bool s_monitor;
+@@ -359,6 +364,13 @@ static volatile bool s_monitor;
  static volatile float s_monitor_db = -100.0f;
  static volatile bool s_chirp;
  static volatile bool s_loopback;
 +#if CONFIG_MUSE_GROVE_CAMERA
 +static volatile bool s_photo_req;   /* muse_voice_request_photo(): a photo-only turn when idle */
++#if CONFIG_MUSE_PHOTO_QUEUE
++static volatile bool s_photo_keep;  /* muse_voice_request_photo_saved(): that one is only saved */
++static volatile bool s_photo_waiting;   /* muse_voice_notes_waiting(), for saved photos */
++#endif
 +#endif
  static volatile bool s_mp3test;
  static atomic_int s_call_view;
  static atomic_bool s_ptt_call;
-@@ -919,8 +926,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
+@@ -919,8 +931,9 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
          go_live();
      }
  #if CONFIG_MUSE_PHOTO_NOTES
@@ -1906,7 +2463,7 @@ index c2e6c38..5859804 100644
      const char *photo = muse_photo_note_label();
      if (photo) {
          muse_state_set_caption("%s", photo);
-@@ -1081,6 +1089,47 @@ static void go_idle(const char *caption);
+@@ -1081,6 +1094,47 @@ static void go_idle(const char *caption);
   * true if interrupted by a new press. *delivered: the VM has the note.
   * opening: the caption until there's a transcript or reply.
   */
@@ -1954,7 +2511,7 @@ index c2e6c38..5859804 100644
  static bool hatch_reply(bool *delivered, const char *opening)
  {
      muse_wakeword_set_playback(true);   /* never trigger on Muse's own voice */
-@@ -1095,6 +1144,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1095,6 +1149,8 @@ static bool hatch_reply(bool *delivered, const char *opening)
      char incomplete[sizeof(text)] = "";   /* DONE's reason a reply was cut short (#115) */
      bool done = false, speaking = false, replied = false;
      size_t played = 0;
@@ -1963,7 +2520,7 @@ index c2e6c38..5859804 100644
      int progress_message = -1;
      int progress_logged = -1;
      float progress = 0;
-@@ -1118,6 +1169,9 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1118,6 +1174,9 @@ static bool hatch_reply(bool *delivered, const char *opening)
                  }
                  break;
              case MUSE_HATCH_EV_REPLY:
@@ -1973,7 +2530,7 @@ index c2e6c38..5859804 100644
  #if CONFIG_MUSE_REPLY_NOTIFY
                  if (!replied) {
                      /* In place of a vibration motor: flash the screen and,
-@@ -1165,11 +1219,19 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1165,11 +1224,19 @@ static bool hatch_reply(bool *delivered, const char *opening)
          if (n) {
              atomic_store(&s_reply_waiting, false);
              if (!speaking) {
@@ -1993,7 +2550,7 @@ index c2e6c38..5859804 100644
              muse_audio_write(buf, n);
              last_audio_us = esp_timer_get_time();
              played += n;
-@@ -1219,6 +1281,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
+@@ -1219,6 +1286,12 @@ static bool hatch_reply(bool *delivered, const char *opening)
      muse_wakeword_set_playback(false);
      ESP_LOGI(TAG, "muse reply: %.2fs of audio, %.2fs total", (double)played / MUSE_AUDIO_RATE,
               (esp_timer_get_time() - t0) / 1e6);
@@ -2006,7 +2563,7 @@ index c2e6c38..5859804 100644
      if (incomplete[0]) {
          /* A capped reply says so (#115), and the caption stays up. */
          ESP_LOGW(TAG, "muse: %s", incomplete);
-@@ -1310,6 +1378,61 @@ static const char *not_ready_reason(void)
+@@ -1310,6 +1383,225 @@ static const char *not_ready_reason(void)
      }
  }
  
@@ -2019,12 +2576,157 @@ index c2e6c38..5859804 100644
 + * reply.
 + */
 +#define PHOTO_MESSAGE "この写真を説明して"
++
++/* Gives Muse a photo (takes it either way) as a turn of its own. False if it can't go. */
++static bool photo_post(char *photo)
++{
++    muse_chat_set_photo_message(PHOTO_MESSAGE);
++    muse_hatch_turn_begin();
++    uint32_t note = muse_chat_note_id();
++    static const int16_t silence[MUSE_AUDIO_CHUNK];
++    for (size_t n = 0; n < MUSE_AUDIO_RATE / 2; n += MUSE_AUDIO_CHUNK) {
++        muse_hatch_turn_audio_wait(silence, MUSE_AUDIO_CHUNK, 200);
++    }
++    if (!muse_chat_attach_jpeg(photo, strlen(photo), note)) {
++        muse_hatch_turn_cancel();
++        return false;
++    }
++    muse_hatch_turn_end();
++    return true;
++}
++
++#if CONFIG_MUSE_PHOTO_QUEUE
++/*
++ * Photos Muse couldn't have (muse_photo_queue.h), sent once it's back, the
++ * oldest first. As with saved notes: awake, each is a turn with its reply;
++ * asleep, it's done once the VM has it, and the reply waits in the app.
++ */
++#define PHOTO_GAP_US 2000000        /* between saved photos: presses and late replies get a look in */
++#define PHOTO_SHOWN_MS 1500         /* a saved photo stays up this long, then the caption says so */
++static muse_hatch_ev_t wait_landed(void);
++static int64_t s_photo_next_us, s_photo_backoff_us = RETRY_MIN_US;
++static int64_t s_photo_since_us;    /* the last save (or the boot that found some): HELD_KEEP_US from here */
++static int s_photo_tries;           /* the oldest's, with Muse within reach */
++
++static void photo_back_off(void)
++{
++    s_photo_next_us = esp_timer_get_time() + s_photo_backoff_us;
++    s_photo_backoff_us = s_photo_backoff_us * 2 > RETRY_MAX_US ? RETRY_MAX_US : s_photo_backoff_us * 2;
++}
++
++/* Whether to send a saved photo now. Coming within reach starts the backoff over. Keeps s_photo_waiting too. */
++static bool photo_due(void)
++{
++    static bool was_ready;
++    int64_t now = esp_timer_get_time();
++    bool ready = muse_hatch_ready();
++    if (ready && !was_ready) {
++        s_photo_next_us = 0;
++        s_photo_backoff_us = RETRY_MIN_US;
++    }
++    was_ready = ready;
++    bool some = muse_photo_queue_count() > 0;
++    s_photo_waiting = some && now - s_photo_since_us < HELD_KEEP_US;
++    return some && ready && now >= s_photo_next_us && !s_photo_req;   /* a new photo goes first */
++}
++
++/* Saves a photo for later; the caption says how it went. */
++static void photo_keep(const char *photo, bool tried)
++{
++    AT("photo: saving");
++    muse_photo_save_t saved = muse_photo_queue_save(photo);
++    AT("photo: saved");
++    if (saved == MUSE_PHOTO_SAVED) {
++        s_photo_since_us = esp_timer_get_time();
++        s_photo_waiting = true;
++        if (tried) {
++            photo_back_off();
++        }
++        vTaskDelay(pdMS_TO_TICKS(PHOTO_SHOWN_MS));
++    }
++    photo_reply_shown();
++    if (saved == MUSE_PHOTO_SAVED) {
++        char caption[96];
++        snprintf(caption, sizeof(caption), "写真を保存しました。つながったら送ります（%d枚）", muse_photo_queue_count());
++        go_idle(caption);
++    } else {
++        go_idle(saved == MUSE_PHOTO_FULL ? "保存した写真がいっぱいです" : "写真を保存できませんでした");
++    }
++}
++
++/* Sends the oldest saved photo. Returns true if a press interrupted the reply. */
++static bool send_saved_photo(bool quiet)
++{
++    AT("a saved photo: reading");
++    char *photo = muse_photo_queue_load();
++    if (!photo) {   /* damaged (removed), or no memory */
++        photo_back_off();
++        return false;
++    }
++    ESP_LOGI(TAG, "sending a saved photo%s (%d waiting), try %d", quiet ? " (asleep)" : "",
++             muse_photo_queue_count(), s_photo_tries + 1);
++    if (!quiet) {
++        muse_state_set_mode(MUSE_MODE_THINKING);
++        muse_state_set_caption("保存した写真を送っています");
++    }
++    bool posted = photo_post(photo), delivered = false, interrupted = false;
++    if (posted && quiet) {
++        delivered = wait_landed() != MUSE_HATCH_EV_NONE;
++        muse_hatch_turn_cancel();   /* the reply is left for the app */
++    } else if (posted) {
++        interrupted = hatch_reply(&delivered, "保存した写真を送っています");
++    }
++    if (delivered) {
++        AT("a saved photo: removing");
++        muse_photo_queue_drop();
++        s_photo_tries = 0;
++        s_photo_backoff_us = RETRY_MIN_US;
++        s_photo_next_us = esp_timer_get_time() + PHOTO_GAP_US;
++        if (quiet) {
++            muse_state_set_caption("保存した写真を送りました");
++        }
++        return interrupted;
++    }
++    const char *caption = "保存した写真は、あとでもう一度送ります";
++    if (!interrupted && muse_hatch_ready() && ++s_photo_tries >= HELD_TRIES) {
++        ESP_LOGW(TAG, "giving up on a saved photo after %d tries", s_photo_tries);
++        muse_photo_queue_drop();
++        s_photo_tries = 0;
++        caption = "保存した写真を1枚送れませんでした";
++    }
++    photo_back_off();
++    if (interrupted) {   /* the press goes first; the photo stays saved */
++        return true;
++    }
++    if (quiet) {
++        muse_state_set_caption("%s", caption);
++    } else {
++        go_idle(caption);
++    }
++    return false;
++}
++#endif
++
 +static bool photo_turn(void)
 +{
++#if CONFIG_MUSE_PHOTO_QUEUE
++    bool keep_only = s_photo_keep;   /* the console's */
++    s_photo_keep = false;
++    muse_hatch_status_t st;
++    muse_hatch_status(&st);
++    if (st.state == MUSE_HATCH_NOT_SET) {
++        go_idle(not_ready_reason());
++        return false;
++    }
++    if (!muse_wifi_connected()) {
++        muse_wifi_apply();   /* retry now, not after the backoff: the capture takes a moment */
++    }
++#else
 +    if (!muse_hatch_ready()) {
 +        go_idle(not_ready_reason());
 +        return false;
 +    }
++#endif
 +    muse_state_set_asleep(false);
 +    muse_state_set_own_turn(true);
 +    set_mode(MUSE_MODE_THINKING);
@@ -2045,30 +2747,49 @@ index c2e6c38..5859804 100644
 +        go_idle("写真が撮れませんでした");
 +        return false;
 +    }
-+    muse_chat_set_photo_message(PHOTO_MESSAGE);
-+    muse_hatch_turn_begin();
-+    uint32_t note = muse_chat_note_id();
-+    static const int16_t silence[MUSE_AUDIO_CHUNK];
-+    for (size_t n = 0; n < MUSE_AUDIO_RATE / 2; n += MUSE_AUDIO_CHUNK) {
-+        muse_hatch_turn_audio_wait(silence, MUSE_AUDIO_CHUNK, 200);
++    bool delivered = false;
++#if CONFIG_MUSE_PHOTO_QUEUE
++    if (keep_only || !muse_hatch_ready()) {
++        muse_state_set_caption("写真を保存しています");
++        photo_keep(photo, false);
++        free(photo);
++        return false;
 +    }
-+    if (!muse_chat_attach_jpeg(photo, strlen(photo), note)) {   /* takes the photo either way */
-+        muse_hatch_turn_cancel();
++    /* A copy until Muse has it: sending takes the photo. */
++    size_t size = strlen(photo) + 1;
++    char *copy = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (copy) {
++        memcpy(copy, photo, size);
++    }
++    ESP_LOGI(TAG, "photo turn: sending");
++    bool posted = photo_post(photo);
++    bool interrupted = posted && hatch_reply(&delivered, "写真を送っています");
++    if (!delivered && !interrupted) {
++        if (copy) {
++            photo_keep(copy, true);
++        } else {
++            s_photo_up = false;
++            go_idle("写真を送れませんでした");
++        }
++    }
++    free(copy);
++    return interrupted;
++#else
++    ESP_LOGI(TAG, "photo turn: sending");
++    if (!photo_post(photo)) {
 +        s_photo_up = false;
 +        go_idle("写真を送れませんでした");
 +        return false;
 +    }
-+    ESP_LOGI(TAG, "photo turn: sending");
-+    muse_hatch_turn_end();
-+    bool delivered;
 +    return hatch_reply(&delivered, "写真を送っています");
++#endif
 +}
 +#endif
 +
  static volatile bool s_resting;
  
  /*
-@@ -2594,6 +2717,9 @@ static void voice_task(void *arg)
+@@ -2594,6 +2886,9 @@ static void voice_task(void *arg)
               * reads false while resting, and briefly after a reply until the
               * wake task applies playback off. */
              bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
@@ -2078,7 +2799,38 @@ index c2e6c38..5859804 100644
                          !muse_wakeword_enabled();
  #if HOLD_NOTES
              /* A press goes first: send_held() leaves it queued and returns
-@@ -2654,6 +2780,22 @@ static void voice_task(void *arg)
+@@ -2611,6 +2906,21 @@ static void voice_task(void *arg)
+                 }
+                 continue;
+             }
++#endif
++#if CONFIG_MUSE_PHOTO_QUEUE
++            if (photo_due() && !press_waiting()) {
++                set_resting(false);
++                muse_wifi_power(MUSE_WIFI_FULL);
++                claim_audio(true);
++                AT("sending a saved photo");
++                pending_down = send_saved_photo(asleep);
++                pre_reset();
++                if (!pending_down && !asleep && muse_state_mode(NULL) != MUSE_MODE_IDLE) {
++                    muse_state_make_happy();
++                    go_idle("");
++                }
++                continue;
++            }
+ #endif
+             set_resting(rest);
+             /* On battery Wi-Fi rests with the codecs, and between turns dozes
+@@ -2622,7 +2932,7 @@ static void voice_task(void *arg)
+                 /* Wait for waking, USB power or a bench request without
+                  * polling (the timeout is only a backstop, or a look for
+                  * Wi-Fi to send saved notes), so the CPU can stay asleep. */
+-                muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
++                muse_state_wait_awake(muse_voice_notes_waiting() ? HELD_POLL_MS : REST_BACKSTOP_MS);
+                 continue;
+             }
+             if (s_chirp || s_mp3test || s_loopback) {
+@@ -2654,6 +2964,22 @@ static void voice_task(void *arg)
                  muse_wakeword_set_playback(false);
                  pre_reset();
              }
@@ -2101,7 +2853,7 @@ index c2e6c38..5859804 100644
              if (s_fail_caption && muse_state_mode(NULL) == MUSE_MODE_IDLE) {
                  /* A turn that failed as Muse went out of reach keeps its
                   * caption until Muse is back. One that failed with Muse
-@@ -2991,6 +3133,14 @@ void muse_voice_request_loopback(void)
+@@ -2991,6 +3317,22 @@ void muse_voice_request_loopback(void)
      muse_state_nudge();
  }
  
@@ -2111,23 +2863,374 @@ index c2e6c38..5859804 100644
 +    s_photo_req = true;
 +    muse_state_nudge();
 +}
++
++#if CONFIG_MUSE_PHOTO_QUEUE
++void muse_voice_request_photo_saved(void)
++{
++    s_photo_keep = true;
++    muse_voice_request_photo();
++}
++#endif
 +#endif
 +
  void muse_voice_request_mp3test(void)
  {
      s_mp3test = true;
+@@ -3004,7 +3346,11 @@ bool muse_voice_resting(void)
+ 
+ bool muse_voice_notes_waiting(void)
+ {
++#if CONFIG_MUSE_PHOTO_QUEUE
++    return s_waiting || s_photo_waiting;
++#else
+     return s_waiting;
++#endif
+ }
+ 
+ /* The redirects above are this file's own: nothing after it (a host test that
 diff --git a/esp32/components/muse/muse_voice.h b/esp32/components/muse/muse_voice.h
-index 6e7b5a7..9d564a9 100644
+index 6e7b5a7..82e6fa3 100644
 --- a/esp32/components/muse/muse_voice.h
 +++ b/esp32/components/muse/muse_voice.h
-@@ -79,6 +79,10 @@ void muse_voice_request_chirp(void);
+@@ -79,6 +79,14 @@ void muse_voice_request_chirp(void);
  
  /* Runs muse_audio_loopback_test() at the current volume (when idle); results go to the log. */
  void muse_voice_request_loopback(void);
 +#if CONFIG_MUSE_GROVE_CAMERA
 +/* Takes a photo with the Grove camera and sends it to Muse on its own (when idle). */
 +void muse_voice_request_photo(void);
++#if CONFIG_MUSE_PHOTO_QUEUE
++/* Takes one and saves it as if Muse were out of reach (muse_photo_queue.h); it goes next, like any saved photo. */
++void muse_voice_request_photo_saved(void);
++#endif
 +#endif
  
  /* Bench test: decodes and plays a built-in MP3 reply. */
  void muse_voice_request_mp3test(void);
+@@ -96,8 +104,8 @@ bool muse_voice_resting(void);
+  * captions and progress. False again as soon as more audio plays. */
+ bool muse_voice_reply_waiting(void);
+ 
+-/* Voice notes recorded out of Muse's reach wait to go, the oldest from the
+- * last half hour: worth keeping Wi-Fi up for. */
++/* Voice notes (or photos, muse_photo_queue.h) taken out of Muse's reach wait
++ * to go, from the last half hour: worth keeping Wi-Fi up for. */
+ bool muse_voice_notes_waiting(void);
+ 
+ /* The talk input was let go (input task): a musegadgets client gets
+diff --git a/esp32/main/owner_data.c b/esp32/main/owner_data.c
+index 06f75bc..4511430 100644
+--- a/esp32/main/owner_data.c
++++ b/esp32/main/owner_data.c
+@@ -48,6 +48,11 @@
+ #if CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS
+ #define FILES_LIVE 1   /* the avatar mounts files: closed to it at a forget, erased once it can't be reading them */
+ #include "muse_avatar.h"
++#define files_in_use muse_avatar_files_mounted
++#elif CONFIG_MUSE_PHOTO_QUEUE
++#define FILES_LIVE 1   /* photos waiting for Muse are there: closed at a forget, as the avatar's are */
++#include "muse_photo_queue.h"
++#define files_in_use muse_photo_queue_in_use
+ #endif
+ 
+ static const char *TAG = "link.owner_data";
+@@ -300,7 +305,7 @@ bool owner_data_forget(const char *why)
+          * file meets a wipe left marked; the gadget restarts before a new owner. Erased now when it hasn't mounted
+          * them, else at the next boot before it does. */
+         atomic_store(&s_files_closed, true);
+-        if (muse_avatar_files_mounted()) ask &= ~(unsigned)P_FILES;
++        if (files_in_use()) ask &= ~(unsigned)P_FILES;
+ #endif
+     }
+ #endif
+diff --git a/esp32/main/owner_data.h b/esp32/main/owner_data.h
+index 8cf1b03..e097e57 100644
+--- a/esp32/main/owner_data.h
++++ b/esp32/main/owner_data.h
+@@ -57,11 +57,12 @@ void owner_data_resume(void);
+ bool owner_data_short_of_room(void);
+ 
+ /* True once a forget closed the avatar's files until the next boot: the gadget restarts before it takes a new
+- * owner. Always false without the avatar (or with apps, whose store wipes them live). */
++ * owner. Always false without the avatar or saved photos (or with apps, whose store wipes them live). */
+ bool owner_data_restart_owed(void);
+ 
+-#if CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS
+-/* True while the avatar may not mount or read "files": from a forget until the next boot, and during a boot's
++#if (CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS) || CONFIG_MUSE_PHOTO_QUEUE
++/* True while the avatar (or the photos waiting for Muse, muse_photo_queue.h)
++ * may not mount or read "files": from a forget until the next boot, and during a boot's
+  * wipe until it is blank and unmarked. */
+ bool owner_data_files_busy(void);
+ #endif
+diff --git a/esp32/tests/owner_data_fakes.h b/esp32/tests/owner_data_fakes.h
+index bc78f84..4cb4c71 100644
+--- a/esp32/tests/owner_data_fakes.h
++++ b/esp32/tests/owner_data_fakes.h
+@@ -90,4 +90,5 @@ void vTaskDelay(int ticks);
+ bool muse_apps_forget_all(void);
+ bool mg_glue_queue_forget(const char *why);
+ bool muse_avatar_files_mounted(void);
++bool muse_photo_queue_in_use(void);
+ void wg1200_weather_forget_owner(void);
+diff --git a/esp32/tests/owner_data_harness.c b/esp32/tests/owner_data_harness.c
+index 5092509..f173fe9 100644
+--- a/esp32/tests/owner_data_harness.c
++++ b/esp32/tests/owner_data_harness.c
+@@ -240,6 +240,7 @@ void vTaskDelay(int ticks) { assert(ticks > 0); }   /* the rest of the system ru
+ bool muse_apps_forget_all(void) { s_apps_forgets++; return !s_apps_mark_fails; }
+ bool mg_glue_queue_forget(const char *why) { assert(why); s_queue_forgets++; return true; }
+ bool muse_avatar_files_mounted(void) { return s_files_mounted; }
++bool muse_photo_queue_in_use(void) { return s_files_mounted; }   /* a photo being read or written */
+ void wg1200_weather_forget_owner(void) { s_weather_forgets++; }
+ 
+ /* ---- the previous owner's flash ---- */
+@@ -346,7 +347,7 @@ static bool hand_set_muse(void) {
+ #else
+ #define QUEUE_RAW 1
+ #endif
+-#if CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS
++#if (CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS) || CONFIG_MUSE_PHOTO_QUEUE
+ #define FILES_LIVE 1   /* the avatar mounts files: closed to it at once, erased once it can't be reading them */
+ #else
+ #define FILES_LIVE 0
+diff --git a/esp32/tests/photo_store_harness.c b/esp32/tests/photo_store_harness.c
+new file mode 100644
+index 0000000..f16ecf0
+--- /dev/null
++++ b/esp32/tests/photo_store_harness.c
+@@ -0,0 +1,171 @@
++/*
++ * components/muse/muse_photo_store.c on a fake NOR flash: programming only
++ * clears bits, and power can go at any write or erase (tests/test_photo_store.py).
++ */
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "muse_photo_store.h"
++
++#define SECTORS 40u
++static uint8_t s_flash[SECTORS * MUSE_PHOTO_SECTOR];
++static int s_power = -1;         /* operations until the power goes, -1 never */
++static int s_ops;
++static bool s_dead;
++static uint8_t s_jpeg[200000], s_back[200000];
++
++static bool power(void) {
++    s_ops++;
++    if (s_dead) return false;
++    if (s_power == 0) s_dead = true;
++    if (s_power > 0) s_power--;
++    return !s_dead;
++}
++static bool rd(void *c, uint32_t off, void *buf, uint32_t n) {
++    (void)c;
++    assert(off + n <= sizeof(s_flash));
++    memcpy(buf, s_flash + off, n);
++    return !s_dead;
++}
++static bool wr(void *c, uint32_t off, const void *buf, uint32_t n) {
++    (void)c;
++    assert(off + n <= sizeof(s_flash));
++    bool on = power();
++    if (!on) n = s_power == 0 ? n / 2 : 0;   /* cut off half way, once */
++    if (!on) s_power = -1;
++    for (uint32_t i = 0; i < n; i++) {
++        assert((s_flash[off + i] & ((const uint8_t *)buf)[i]) == ((const uint8_t *)buf)[i]);   /* onto erased flash */
++        s_flash[off + i] &= ((const uint8_t *)buf)[i];
++    }
++    return on;
++}
++static bool er(void *c, uint32_t off) {
++    (void)c;
++    assert(off % MUSE_PHOTO_SECTOR == 0 && off < sizeof(s_flash));
++    if (!power()) return false;
++    memset(s_flash + off, 0xff, MUSE_PHOTO_SECTOR);
++    return true;
++}
++static const muse_photo_io_t IO = {.sectors = SECTORS, .read = rd, .write = wr, .erase = er};
++
++static bool blank(void) {
++    for (size_t i = 0; i < sizeof(s_flash); i++) if (s_flash[i] != 0xff) return false;
++    return true;
++}
++static uint32_t size_of(unsigned id) { return 1 + (id * 7919u) % 60000u; }
++static const uint8_t *jpeg(unsigned id) {
++    srand(id);
++    for (uint32_t i = 0; i < size_of(id); i++) s_jpeg[i] = (uint8_t)rand();
++    return s_jpeg;
++}
++static bool oldest_is(muse_photo_store_t *s, unsigned id) {
++    if (muse_photo_store_oldest(s) != size_of(id) || !muse_photo_store_read(s, s_back)) return false;
++    return !memcmp(s_back, jpeg(id), size_of(id));
++}
++static void fresh(void) {
++    memset(s_flash, 0xff, sizeof(s_flash));
++    s_power = -1;
++    s_dead = false;
++}
++
++/* Random saves, sends and restarts: always the same photos, oldest first, as a plain list. */
++static void a_long_life(void) {
++    fresh();
++    muse_photo_store_t s;
++    assert(muse_photo_store_open(&s, &IO));
++    unsigned first = 1, next = 1, full = 0, seed = 7;
++    for (int i = 0; i < 4000; i++) {
++        seed = seed * 1103515245u + 12345u;
++        unsigned what = (seed >> 16) % 8;
++        if (what < 4) {
++            muse_photo_save_t r = muse_photo_store_add(&s, jpeg(next), size_of(next));
++            assert(r != MUSE_PHOTO_FAILED);
++            if (r == MUSE_PHOTO_SAVED) next++;
++            else { full++; assert(s.count > 0); }
++        } else if (what < 7) {
++            if (first < next) {
++                assert(oldest_is(&s, first) && muse_photo_store_remove(&s));
++                first++;
++            }
++        } else {
++            assert(muse_photo_store_open(&s, &IO));   /* a restart */
++        }
++        assert(s.count == (int)(next - first));
++        assert(first == next ? !muse_photo_store_oldest(&s) && blank() : oldest_is(&s, first));
++    }
++    assert(full > 50 && next > 500);
++    printf("%u photos in order over restarts, %u turned away full, blank when empty\n", next - 1, full);
++}
++
++/* Power lost at every single write and erase of a save and of a removal. */
++static void power_cuts(void) {
++    int cuts = 0;
++    for (int removing = 0; removing < 2; removing++) {
++        for (int at = 0;; at++) {
++            fresh();
++            muse_photo_store_t s;
++            assert(muse_photo_store_open(&s, &IO));
++            for (unsigned id = 7; id <= 9; id++) assert(muse_photo_store_add(&s, jpeg(id), size_of(id)) == MUSE_PHOTO_SAVED);
++            s_ops = 0;
++            s_power = at;
++            bool done = removing ? muse_photo_store_remove(&s)
++                                 : muse_photo_store_add(&s, jpeg(10), size_of(10)) == MUSE_PHOTO_SAVED;
++            bool cut = s_dead;
++            s_power = -1;
++            s_dead = false;
++            assert(done == !cut);
++            assert(muse_photo_store_open(&s, &IO));
++            unsigned id = 7;
++            if (removing && s.count == 3 && !oldest_is(&s, 7)) {   /* half gone: known damaged, then cleared */
++                assert(muse_photo_store_remove(&s));
++                id = 8;
++            } else if (removing) {
++                id = s.count == 3 ? 7 : 8;
++            }
++            unsigned last = !removing && s.count == 4 ? 10 : 9;
++            if (!removing) assert(done ? last == 10 : last == 9);
++            for (; id <= last; id++) assert(oldest_is(&s, id) && muse_photo_store_remove(&s));
++            assert(!s.count && blank());
++            if (!cut) break;
++            cuts++;
++        }
++    }
++    assert(cuts > 15);
++    printf("%d power cuts: the other photos kept, nothing half-saved taken for a photo, nothing left behind\n", cuts);
++}
++
++static void limits(void) {
++    fresh();
++    muse_photo_store_t s;
++    assert(muse_photo_store_open(&s, &IO) && !muse_photo_store_read(&s, s_back) && muse_photo_store_remove(&s));
++    assert(muse_photo_store_add(&s, s_jpeg, 0) == MUSE_PHOTO_FAILED);
++    assert(muse_photo_store_add(&s, s_jpeg, SECTORS * MUSE_PHOTO_SECTOR) == MUSE_PHOTO_FULL && blank());
++    assert(muse_photo_store_add(&s, s_jpeg, SECTORS * MUSE_PHOTO_SECTOR - 32) == MUSE_PHOTO_SAVED);   /* all of it */
++    assert(muse_photo_store_add(&s, s_jpeg, 1) == MUSE_PHOTO_FULL);
++    assert(muse_photo_store_remove(&s) && blank());
++    /* Something else's data there (a file system): no photos, and it gives way. */
++    for (size_t i = 0; i < sizeof(s_flash); i++) s_flash[i] = (uint8_t)(i * 31);
++    assert(muse_photo_store_open(&s, &IO) && !s.count);
++    assert(muse_photo_store_add(&s, jpeg(5), size_of(5)) == MUSE_PHOTO_SAVED && oldest_is(&s, 5));
++    /* A damaged photo is told from a good one. */
++    s_flash[s.recs[0].start * MUSE_PHOTO_SECTOR + 32] ^= 1;
++    assert(!muse_photo_store_read(&s, s_back));
++    /* The numbering wraps. */
++    fresh();
++    assert(muse_photo_store_open(&s, &IO));
++    s.seq = 0xfffffffeu;
++    for (unsigned id = 1; id <= 4; id++) assert(muse_photo_store_add(&s, jpeg(id), size_of(id)) == MUSE_PHOTO_SAVED);
++    assert(muse_photo_store_open(&s, &IO) && s.count == 4);
++    for (unsigned id = 1; id <= 4; id++) assert(oldest_is(&s, id) && muse_photo_store_remove(&s));
++    printf("limits, foreign data, damage and wrapping\n");
++}
++
++int main(void) {
++    limits();
++    power_cuts();
++    a_long_life();
++    printf("ok\n");
++    return 0;
++}
+diff --git a/esp32/tests/test_owner_data.py b/esp32/tests/test_owner_data.py
+index f75c0f5..969622b 100644
+--- a/esp32/tests/test_owner_data.py
++++ b/esp32/tests/test_owner_data.py
+@@ -38,12 +38,13 @@ BUILDS = {
+     "apps on": ["CONFIG_MUSE_WASM_APPS"],
+     "BLE audio": ["CONFIG_MUSE_GADGET_BLE_AUDIO"],
+     "avatar": ["CONFIG_MUSE_AVATAR_SYNC"],
++    "saved photos": ["CONFIG_MUSE_PHOTO_QUEUE"],
+     "apps and avatar": ["CONFIG_MUSE_WASM_APPS", "CONFIG_MUSE_AVATAR_SYNC"],
+     "WG1200": ["CONFIG_MUSE_BOARD_WXM_WG1200"],
+ }
+ 
+ HEADERS = ["esp_log.h", "esp_partition.h", "nvs.h", "freertos/FreeRTOS.h", "freertos/task.h", "muse_apps.h",
+-           "mg_glue.h", "muse_avatar.h", "wg1200_weather.h"]
++           "mg_glue.h", "muse_avatar.h", "muse_photo_queue.h", "wg1200_weather.h"]
+ 
+ 
+ def define(path: str, name: str) -> str:
+diff --git a/esp32/tests/test_photo_store.py b/esp32/tests/test_photo_store.py
+new file mode 100644
+index 0000000..1b6db1a
+--- /dev/null
++++ b/esp32/tests/test_photo_store.py
+@@ -0,0 +1,38 @@
++"""Photos waiting for Muse in flash (components/muse/muse_photo_store.c): kept
++in order over restarts, whole or not at all after a power cut, refused when
++there's no room, and their flash blank once they've gone."""
++
++from __future__ import annotations
++
++import os
++import shlex
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++class PhotoStore(unittest.TestCase):
++    def test_store_on_a_fake_flash(self) -> None:
++        cc = shlex.split(os.environ.get("CC", "cc"))
++        if not cc or shutil.which(cc[0]) is None:
++            self.skipTest("C compiler not available")
++        with tempfile.TemporaryDirectory() as tmp:
++            exe = Path(tmp) / "photo_store"
++            built = subprocess.run(
++                [*cc, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
++                 "-I", str(ROOT / "components/muse"), str(ROOT / "components/muse/muse_photo_store.c"),
++                 str(ROOT / "tests/photo_store_harness.c"), "-o", str(exe)],
++                capture_output=True, text=True)
++            self.assertEqual(built.returncode, 0, built.stderr)
++            ran = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
++            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
++            self.assertIn("ok\n", ran.stdout)
++            print(ran.stdout)
++
++
++if __name__ == "__main__":
++    unittest.main()

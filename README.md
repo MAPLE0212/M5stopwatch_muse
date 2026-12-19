@@ -73,6 +73,19 @@ the message. The rim icons, the yellow talk icon (drawn as ♫) included, are
 hidden. The first photo
 after a while takes about 6 s (the camera boots); the next ones take under 1 s.
 
+**Out of Muse's reach** (no Wi-Fi, or Muse doesn't answer), the photo is saved
+in the StopWatch's flash instead and goes once Muse is back, the oldest first,
+each with Muse's reply (`CONFIG_MUSE_PHOTO_QUEUE`). No SD card is needed: the
+4 MB `files` partition holds 20 to 45 photos (85 to 190 KB each, more detail
+takes more), and they survive a restart or a
+flat battery. Full, it turns new photos away and keeps the old ones. A photo is
+erased from the flash once Muse has it, or dropped after 8 failed tries with
+Muse in reach. While one waits, Wi-Fi stays up for up to 30 minutes of sleep
+(after that it goes when you wake the StopWatch). Unpairing or resetting
+erases them all and restarts the StopWatch. They aren't encrypted in the flash.
+To try it at your desk, `>photo.save` on the serial console saves one as if
+offline, and it is sent right after.
+
 Holding yellow sends a voice note only: with the Grove camera, photos go
 only with the blue double press (the "Photo with voice notes" setting is
 left out).
@@ -117,8 +130,8 @@ When you set up Japanese, try asking: "Reply with just one word in Japanese: 'he
 | Path | Contents |
 |---|---|
 | `muse-gadget-sdk/` | Official SDK (git clone; `tumble.patch` applied) |
-| `sdkconfig.ja` | Additional settings (Japanese captions, muted, tumble, Grove camera) |
-| `tumble.patch` | The SDK additions (tumble, touch look, Grove camera) |
+| `sdkconfig.ja` | Additional settings (Japanese captions, muted, tumble, Grove camera, saved photos) |
+| `tumble.patch` | The SDK additions (tumble, touch look, Grove camera, saved photos) |
 | `cams3_grove/` | Unit CamS3-5MP firmware: photos over the Grove cable |
 | `muse.sh` | build / flash / token / monitor |
 | `set_token.py` | Sends the token over serial, same as the official web flasher |
