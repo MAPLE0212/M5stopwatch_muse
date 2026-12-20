@@ -3,7 +3,7 @@
 Put Meta's [Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) on the
 M5Stack StopWatch (C152) and turn it into a gadget you can talk to Muse with.
 Compared with the official web flasher, this build adds **Japanese reply captions** (`CONFIG_MUSE_CJK_FONT`),
-and it **starts muted** (`CONFIG_MUSE_DEFAULT_VOLUME=0`; replies show only as captions).
+and it **starts muted** (`CONFIG_MUSE_DEFAULT_VOLUME=0`; replies show only as captions until you turn the sound on).
 To make sound, turn it on with the yellow button or Settings > Sound on the device (the setting is saved on the device).
 
 ## What you need
@@ -36,6 +36,20 @@ Then pair from the phone:
 | Yellow (top left) | Hold to talk, release to send / pairing confirmation |
 | Blue (top right) | Speaker on/off; double press sends a photo (Grove camera) |
 | Red (bottom left) | Power |
+
+### Spoken replies (experimental)
+
+With the speaker on (blue) and the volume up, replies are read out in Muse's own voice
+(`CONFIG_MUSE_SPEAK_REPLIES`). The StopWatch sends each reply's text to Muse's Gadget API,
+`POST /api/gadget/voice/speak`, and plays the MP3 that comes back, with the captions following;
+speech starts about 2 s after the text. With the speaker off, or if Muse refuses, replies show
+only as captions. Only the first 1,023 bytes of a reply are read (about 340 Japanese characters).
+
+Tested on 2026-12-20. The route is documented only in an unmerged SDK pull request
+([#879](https://github.com/meta/muse-gadget-sdk/pull/879)), so it may change. To check it without
+sound, type `>speak.test TEXT` on the serial console: it logs the HTTP status and the size.
+The patch also has the official StopWatch speaker fix (GPIO14, SDK commit `dc8b276`), without
+which the speaker can whine instead of playing.
 
 ### Tumble (turn it over)
 
@@ -130,8 +144,8 @@ When you set up Japanese, try asking: "Reply with just one word in Japanese: 'he
 | Path | Contents |
 |---|---|
 | `muse-gadget-sdk/` | Official SDK (git clone; `tumble.patch` applied) |
-| `sdkconfig.ja` | Additional settings (Japanese captions, muted, tumble, Grove camera, saved photos) |
-| `tumble.patch` | The SDK additions (tumble, touch look, Grove camera, saved photos) |
+| `sdkconfig.ja` | Additional settings (Japanese captions, muted, tumble, Grove camera, saved photos, spoken replies) |
+| `tumble.patch` | The SDK additions (tumble, touch look, Grove camera, saved photos, spoken replies) |
 | `cams3_grove/` | Unit CamS3-5MP firmware: photos over the Grove cable |
 | `muse.sh` | build / flash / token / monitor |
 | `set_token.py` | Sends the token over serial, same as the official web flasher |

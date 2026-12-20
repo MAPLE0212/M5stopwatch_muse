@@ -26,10 +26,10 @@ index fcb1e17..30a6b75 100644
              # BMI270 registry/lifecycle adapter; vendor driver is a gated managed dependency.
              list(APPEND srcs "boards/bmi270_device.c" "boards/imu_events.c")
 diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
-index c0b9d31..9861a22 100644
+index c0b9d31..08ee843 100644
 --- a/esp32/components/muse/Kconfig
 +++ b/esp32/components/muse/Kconfig
-@@ -475,9 +475,37 @@ menu "Muse"
+@@ -475,9 +475,48 @@ menu "Muse"
              memory and preview decoding shares CPU time with voice and Link.
              Leave disabled to build without camera support.
  
@@ -42,6 +42,17 @@ index c0b9d31..9861a22 100644
 +            Grove port. The unit runs cams3_grove (a UART over its Grove
 +            D+/D- lines, 2 Mbaud); the board powers it from the Grove 5 V
 +            boost while photos are taken and turns it off after a minute.
++
++    config MUSE_SPEAK_REPLIES
++        bool "Speak replies in the Muse's voice (experimental)"
++        depends on MUSE_HATCH
++        default n
++        help
++            With the speaker on, each reply's text goes to the Gadget API's
++            /api/gadget/voice/speak and the MP3 it returns is played. Where
++            Muse doesn't offer it, and with the speaker off, replies are
++            shown at reading pace as before. ">speak.test TEXT" on the
++            serial console asks for speech and logs the answer, unplayed.
 +
 +    config MUSE_PHOTO_QUEUE
 +        bool "Keep photos taken out of Muse's reach, and send them later"
@@ -68,7 +79,7 @@ index c0b9d31..9861a22 100644
          default y
          help
              Adds "Photo with voice notes" to Settings, off until the person
-@@ -548,6 +576,38 @@ menu "Muse"
+@@ -548,6 +587,38 @@ menu "Muse"
              rarer characters and Korean show as boxes. Takes about 910 KB of
              flash, against about 1.2 MB.
  
@@ -108,7 +119,7 @@ index c0b9d31..9861a22 100644
          bool "Show Vietnamese and other accented letters in captions"
          depends on MUSE_ENABLED && !MUSE_UI_FREEINK
 diff --git a/esp32/components/muse/boards/board_m5stack_stopwatch.c b/esp32/components/muse/boards/board_m5stack_stopwatch.c
-index 1bba3ea..ec6dce5 100644
+index 1bba3ea..cf48e44 100644
 --- a/esp32/components/muse/boards/board_m5stack_stopwatch.c
 +++ b/esp32/components/muse/boards/board_m5stack_stopwatch.c
 @@ -54,6 +54,7 @@
@@ -119,7 +130,19 @@ index 1bba3ea..ec6dce5 100644
  #include <stdlib.h>
  #include <string.h>
  
-@@ -314,14 +315,29 @@ static esp_err_t pmic_update(uint8_t reg, uint8_t mask, uint8_t bits)
+@@ -238,6 +239,11 @@ static const char *TAG = "board";
+ #define IOE_SPK IOE_PIN(10)
+ #define IOE_OUTPUTS (IOE_AUDIO | IOE_TP_RST | IOE_LCD_RST | IOE_L3B | IOE_MOTOR | IOE_SPK)
+ #define SPK_PA_PIN 10              /* es8311's pa_pin, routed to the expander by s_ioe_gpio */
++#if !CONFIG_MUSE_BOARD_M5STACK_TRIVIAPOD
++#define SPK_PA_GPIO GPIO_NUM_14     /* the amp plays only with this and IO10 both high, as M5's factory
++                                    * hal_ioe.cpp (ioe_speaker_enable) drives them; the TriviaPOD's
++                                    * speaker plays on IO10 alone and its GPIO14 is unmapped */
++#endif
+ #define MOTOR_PWM_HZ 5000          /* as M5's factory firmware sets it */
+ #define MOTOR_DUTY (0x0FFF * 85 / 100)   /* 12 bits: the factory's strength 80 (25-100 %) */
+ #define MOTOR_PWM_ON 0x8000
+@@ -314,14 +320,29 @@ static esp_err_t pmic_update(uint8_t reg, uint8_t mask, uint8_t bits)
   * (active high). Keep the USB indicator, but save its current on battery.
   * Use a checked VIN read, as factory hal_pmic.cpp does; an I2C failure is
   * not a power-source transition. pmic_update preserves charging and rails. */
@@ -150,6 +173,43 @@ index 1bba3ea..ec6dce5 100644
  static int pmic_mv(uint8_t reg)
  {
      uint8_t b[2];
+@@ -508,7 +529,21 @@ static int ioe_gpio_setup(int16_t gpio, audio_gpio_dir_t dir, audio_gpio_mode_t
+ static int ioe_gpio_set(int16_t gpio, bool high)
+ {
+     (void)gpio;
+-    return ioe_set(IOE_SPK, high) == ESP_OK ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_WRITE_FAIL;
++#ifdef SPK_PA_GPIO
++    if (!high) {
++        gpio_set_level(SPK_PA_GPIO, 0);
++    }
++#endif
++    if (ioe_set(IOE_SPK, high) != ESP_OK) {
++        return ESP_CODEC_DEV_WRITE_FAIL;
++    }
++#ifdef SPK_PA_GPIO
++    if (high && gpio_set_level(SPK_PA_GPIO, 1) != ESP_OK) {   /* only once the expander's enable took */
++        ioe_set(IOE_SPK, false);
++        return ESP_CODEC_DEV_WRITE_FAIL;
++    }
++#endif
++    return ESP_CODEC_DEV_OK;
+ }
+ 
+ static bool ioe_gpio_get(int16_t gpio)
+@@ -803,6 +838,13 @@ static esp_err_t init(void)
+     ESP_RETURN_ON_ERROR(ioe_update(IOE_OUT, IOE_OUTPUTS, IOE_AUDIO | IOE_TP_RST | IOE_LCD_RST | IOE_L3B), TAG,
+                         "ioe levels");
+     ESP_RETURN_ON_ERROR(ioe_update(IOE_MODE, IOE_OUTPUTS, IOE_OUTPUTS), TAG, "ioe outputs");
++#ifdef SPK_PA_GPIO
++    /* The amp's S3-side enable starts off too (factory hal_ioe.cpp: GPIO14 output, low). */
++    ESP_RETURN_ON_ERROR(gpio_reset_pin(SPK_PA_GPIO), TAG, "amp gpio reset");
++    ESP_RETURN_ON_ERROR(gpio_set_pull_mode(SPK_PA_GPIO, GPIO_FLOATING), TAG, "amp gpio no pull");
++    ESP_RETURN_ON_ERROR(gpio_set_level(SPK_PA_GPIO, 0), TAG, "amp gpio off");
++    ESP_RETURN_ON_ERROR(gpio_set_direction(SPK_PA_GPIO, GPIO_MODE_OUTPUT), TAG, "amp gpio output");
++#endif
+     vTaskDelay(pdMS_TO_TICKS(10));
+     ESP_RETURN_ON_ERROR(ioe_set(IOE_TP_RST | IOE_LCD_RST, false), TAG, "panel reset");
+     vTaskDelay(pdMS_TO_TICKS(10));
 diff --git a/esp32/components/muse/boards/stopwatch_grove_camera.c b/esp32/components/muse/boards/stopwatch_grove_camera.c
 new file mode 100644
 index 0000000..d862e94
@@ -635,7 +695,7 @@ index 0000000..7ce9dcd
 +}
 +#endif
 diff --git a/esp32/components/muse/muse_chat.h b/esp32/components/muse/muse_chat.h
-index 8d6e9cd..0be1807 100644
+index 8d6e9cd..efc3160 100644
 --- a/esp32/components/muse/muse_chat.h
 +++ b/esp32/components/muse/muse_chat.h
 @@ -102,6 +102,14 @@ void muse_hatch_turn_cancel(void);
@@ -653,11 +713,47 @@ index 8d6e9cd..0be1807 100644
  /* The note muse_hatch_turn_begin() just started (voice task). */
  uint32_t muse_chat_note_id(void);
  
+@@ -194,6 +202,11 @@ size_t muse_hatch_turn_audio_wait(const int16_t *pcm, size_t frames, int wait_ms
+  * press ends a typed turn; a typed turn is refused while a voice turn runs.
+  */
+ void muse_hatch_text_turn(char *text);
++
++#if CONFIG_MUSE_SPEAK_REPLIES
++/* Asks Muse to speak text and logs what came back; nothing is played. */
++void muse_hatch_speak_test(const char *text);
++#endif
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+ /* As muse_hatch_text_turn, and also drives the on-screen THINKING/SPEAKING
+  * avatar and paged reply captions on the WG1200 touchscreen. */
 diff --git a/esp32/components/muse/muse_chat_session.cpp b/esp32/components/muse/muse_chat_session.cpp
-index b0e45c3..593e7ea 100644
+index b0e45c3..899d006 100644
 --- a/esp32/components/muse/muse_chat_session.cpp
 +++ b/esp32/components/muse/muse_chat_session.cpp
-@@ -343,6 +343,7 @@ struct turn_t {
+@@ -185,6 +185,9 @@ enum cmd_type_t : uint8_t {
+ #if CONFIG_MUSE_PHOTO_NOTES
+     CMD_PHOTO,
+ #endif
++#if CONFIG_MUSE_SPEAK_REPLIES
++    CMD_SPEAK_TEST,
++#endif
+ };
+ 
+ struct cmd_t {
+@@ -251,11 +254,12 @@ static int64_t s_auto_backoff_us = AUTO_RETRY_MIN_US;
+ 
+ /* ---- Streams on the connection ---- */
+ 
+-enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE };
++enum kind_t : uint8_t { K_NONE, K_SUB, K_DICT, K_CHAT, K_TTS, K_CALL, K_END_CALL, K_OPTION_STATE, K_SPEAK_TEST };
+ 
+ struct stream_t {
+     int64_t id;
+     kind_t kind;
++    ServiceType service;     /* the VM backend it was opened on */
+     int status;
+     int msg;                 /* K_TTS: index into the turn's messages */
+     char *line;              /* NDJSON line / buffered body */
+@@ -343,6 +347,7 @@ struct turn_t {
  #if CONFIG_MUSE_PHOTO_NOTES
      char *photo;             /* base64 JPEG to send after the note's audio, freed once sent or dropped */
      size_t photo_len;
@@ -665,7 +761,47 @@ index b0e45c3..593e7ea 100644
  #endif
  };
  
-@@ -1570,13 +1571,75 @@ static bool send_note_part(bool last)
+@@ -935,16 +940,19 @@ static bool send_reset(int64_t id)
+     if (!s_connected || id <= 0) {
+         return true;
+     }
+-    close_stream(find_stream(id));
++    stream_t *s = find_stream(id);
++    ServiceType service = s ? s->service : ServiceType::Daemon;
++    close_stream(s);
+     ResetView rv{ ResetCode::Cancelled, StringView("cancelled") };
+-    auto r = s_conn.session->StartOutboundReset(ServiceType::Daemon, id, rv, ByteSpan(s_conn.svc, SCRATCH),
++    auto r = s_conn.session->StartOutboundReset(service, id, rv, ByteSpan(s_conn.svc, SCRATCH),
+                                                 ByteSpan(s_conn.env, SCRATCH));
+     return r.ok() && flush_outbound(&s_conn);
+ }
+ 
+ /* Opens a request stream. Returns its id, or 0 if the connection failed. */
+ static int64_t open_stream(kind_t kind, const char *verb, const char *path, const char *content_type,
+-                           const char *accept, const char *body, bool end_body)
++                           const char *accept, const char *body, bool end_body,
++                           ServiceType service = ServiceType::Daemon)
+ {
+     stream_t *slot = nullptr;
+     for (auto &s : s_streams) {
+@@ -976,7 +984,7 @@ static int64_t open_stream(kind_t kind, const char *verb, const char *path, cons
+     req.headers = Span<const HeaderView>(hdrs, nh);
+     req.body = body ? ConstByteSpan(reinterpret_cast<const uint8_t *>(body), strlen(body)) : ConstByteSpan();
+     req.end_body = end_body;
+-    auto r = s_conn.session->StartOutboundApplicationRequest(ServiceType::Daemon, id, req,
++    auto r = s_conn.session->StartOutboundApplicationRequest(service, id, req,
+                                                              ByteSpan(s_conn.svc, SCRATCH),
+                                                              ByteSpan(s_conn.env, SCRATCH));
+     if (!r.ok()) {
+@@ -988,6 +996,7 @@ static int64_t open_stream(kind_t kind, const char *verb, const char *path, cons
+     }
+     slot->id = id;
+     slot->kind = kind;
++    slot->service = service;
+     slot->status = 0;
+     slot->msg = -1;
+     slot->len = 0;
+@@ -1570,13 +1579,75 @@ static bool send_note_part(bool last)
   * isn't known until the end, so the WAV header gives the streaming "unknown"
   * size and the server reads to the end of the data.
   */
@@ -743,7 +879,7 @@ index b0e45c3..593e7ea 100644
      s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
      if (!s_turn.chat_id) {
          return false;
-@@ -1585,6 +1648,13 @@ static bool open_note(void)
+@@ -1585,6 +1656,13 @@ static bool open_note(void)
      if (!send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(head), head_len, false)) {
          return false;
      }
@@ -757,7 +893,7 @@ index b0e45c3..593e7ea 100644
      muse_hatch_wav_header(s_turn.note, MIC_RATE);
      s_turn.note_len = MUSE_HATCH_WAV_HEADER;
      return true;
-@@ -1606,8 +1676,9 @@ static bool send_note_photo(void)
+@@ -1606,8 +1684,9 @@ static bool send_note_photo(void)
      size_t len = s_turn.photo_len;
      s_turn.photo = nullptr;
      bool cancelled = s_gen.load() != s_turn.gen;
@@ -769,7 +905,7 @@ index b0e45c3..593e7ea 100644
      for (size_t off = 0; ok && !cancelled && off < len; off += CHAT_PART) {
          cancelled = s_gen.load() != s_turn.gen;
          size_t n = len - off < CHAT_PART ? len - off : CHAT_PART;
-@@ -1620,7 +1691,7 @@ static bool send_note_photo(void)
+@@ -1620,7 +1699,7 @@ static bool send_note_photo(void)
          turn_finish();   /* resets the half-sent request */
          return true;
      }
@@ -778,7 +914,7 @@ index b0e45c3..593e7ea 100644
      return ok && send_body(s_turn.chat_id, reinterpret_cast<const uint8_t *>(MUSE_CHAT_PHOTO_TAIL),
                             sizeof(MUSE_CHAT_PHOTO_TAIL) - 1, true);
  }
-@@ -1641,6 +1712,33 @@ static void photo_attach(char *photo, size_t len, uint32_t gen)
+@@ -1641,6 +1720,33 @@ static void photo_attach(char *photo, size_t len, uint32_t gen)
  /* Moves the mic into the note request; on release, sends the rest and waits for the reply. */
  static bool record_note(void)
  {
@@ -812,8 +948,269 @@ index b0e45c3..593e7ea 100644
      for (;;) {
          size_t room = NOTE_PART_BYTES - s_turn.note_len;
          size_t left = NOTE_MAX_BYTES - s_turn.pcm_bytes;
+@@ -2563,6 +2669,91 @@ static bool has_reply_text(void)
+ }
+ #endif
+ 
++#if CONFIG_MUSE_SPEAK_REPLIES
++/* The Gadget API speaks any text in the Muse's own voice (MP3, streamed). */
++#define SPEAK_PATH "/api/gadget/voice/speak"
++#define SPEAK_STALL_US (15 * 1000000LL)    /* nothing to play and nothing arriving: give up on the speech */
++static int64_t s_speak_rx_us;              /* the request, then its last audio */
++static size_t s_speak_bytes;
++
++/* Asks for text (at most len bytes, cut at a whole character) as speech. */
++static int64_t speak_open(kind_t kind, const char *text, size_t len)
++{
++    size_t n = strnlen(text, len);
++    if (n == len) {
++        while (n && ((uint8_t)text[n - 1] & 0xC0) == 0x80) {
++            n--;
++        }
++        if (n && ((uint8_t)text[n - 1] & 0x80)) {
++            n--;   /* its lead byte: the last character may be cut */
++        }
++    }
++    char *copy = strndup(text, n);
++    cJSON *body = cJSON_CreateObject();
++    char *json = nullptr;
++    if (copy && body && cJSON_AddStringToObject(body, "text", copy) &&
++        cJSON_AddStringToObject(body, "format", "mp3") && cJSON_AddTrueToObject(body, "stream")) {
++        json = cJSON_PrintUnformatted(body);
++    }
++    int64_t id = json ? open_stream(kind, "POST", SPEAK_PATH, "application/json", "audio/mpeg", json, true,
++                                    ServiceType::Gadget)
++                      : 0;
++    cJSON_free(json);
++    cJSON_Delete(body);
++    free(copy);
++    s_speak_rx_us = now_us();
++    s_speak_bytes = 0;
++    return id;
++}
++
++/* Starts message i's speech. False: shown at reading pace, as without it. */
++static bool speak_message(int i)
++{
++    msg_t &m = s_turn.msgs[i];
++    if (!s_turn.texts || !s_turn.texts[i * TEXT_MAX] || s_turn.text || !muse_settings_speaker_on() ||
++        muse_settings_volume() <= 0) {
++        return false;
++    }
++    int64_t id = speak_open(K_TTS, s_turn.texts + i * TEXT_MAX, TEXT_MAX - 1);
++    stream_t *s = find_stream(id);
++    if (!id || !s) {
++        return false;
++    }
++    s->msg = i;
++    m.pcm_start = s_turn.pcm_out;
++    m.pcm_frames = 0;
++    m.tts = TTS_ACTIVE;
++    s_turn.tts_msg = i;
++    s_turn.silent = false;
++    s_turn.mp3_len = 0;
++    s_turn.mp3_ended = false;
++    s_turn.kbps = 0;
++    s_turn.down_rate = 0;
++    mp3dec_init(&s_turn.dec);
++    ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
++    return true;
++}
++#endif
++
++/* Message i without speech: silence at reading pace carries its captions. */
++static void pace_message(int i)
++{
++    msg_t &m = s_turn.msgs[i];
++    m.pcm_start = s_turn.pcm_out;
++    /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
++     * was kept at reading pace, not stretched over the whole reply's time
++     * (the Watcher keeps the rest for review). */
++    size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
++    m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
++    m.tts = TTS_ACTIVE;
++    s_turn.tts_msg = i;
++    s_turn.silent = true;
++#if CONFIG_MUSE_BOARD_WXM_WG1200
++    s_turn.pace_us = now_us();
++#endif
++    ESP_LOGI(TAG, "showing message %s (%u chars)", m.id, (unsigned)m.len);
++}
++
+ static void start_tts(void)
+ {
+     if (s_turn.tts_msg >= 0) {
+@@ -2594,34 +2785,13 @@ static void start_tts(void)
+         if (m.tts != TTS_QUEUED) {
+             continue;
+         }
+-        /*
+-         * Replies are text, shown at reading pace: silence in place of speech
+-         * paces the captions and ends the turn. To speak them instead, send
+-         * the message's text (s_turn.texts + i * TEXT_MAX, if texts was
+-         * allocated; up to TEXT_MAX - 1 bytes) to a TTS API of your choice and
+-         * play the MP3 it returns. In place of the silence below: keep
+-         * m.tts = TTS_ACTIVE and s_turn.tts_msg = i, set s_turn.silent = false,
+-         * m.pcm_start = s_turn.pcm_out, m.pcm_frames = 0, s_turn.mp3_len = 0,
+-         * s_turn.mp3_ended = false, s_turn.kbps = 0, s_turn.down_rate = 0 and
+-         * mp3dec_init(&s_turn.dec). Then, on this task, pass the MP3 to
+-         * tts_data() as it arrives (it buffers up to MP3_BUF and drops the
+-         * rest, so hold off while it's full) and set s_turn.mp3_ended at the
+-         * end. decode() plays it at the speaker's volume, captions following,
+-         * and finishes the message once it's drained.
+-         */
+-        m.pcm_start = s_turn.pcm_out;
+-        /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
+-         * was kept at reading pace, not stretched over the whole reply's time
+-         * (the Watcher keeps the rest for review). */
+-        size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
+-        m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+-        m.tts = TTS_ACTIVE;
+-        s_turn.tts_msg = i;
+-        s_turn.silent = true;
+-#if CONFIG_MUSE_BOARD_WXM_WG1200
+-        s_turn.pace_us = now_us();
++#if CONFIG_MUSE_SPEAK_REPLIES
++        if (!speak_message(i)) {
++            pace_message(i);
++        }
++#else
++        pace_message(i);
+ #endif
+-        ESP_LOGI(TAG, "showing message %s (%u chars)", m.id, (unsigned)m.len);
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+         if (s_turn.ui_text) {
+             show_ui_reply_page();
+@@ -2642,6 +2812,10 @@ static void tts_data(const uint8_t *data, size_t len)
+         len = MP3_BUF - s_turn.mp3_len;
+     }
+     mark(M_MP3);
++#if CONFIG_MUSE_SPEAK_REPLIES
++    s_speak_rx_us = now_us();
++    s_speak_bytes += len;
++#endif
+     memcpy(s_turn.mp3 + s_turn.mp3_len, data, len);
+     s_turn.mp3_len += len;
+ }
+@@ -2655,10 +2829,21 @@ static void tts_end(stream_t *s, bool ok)
+     }
+     if (ok) {
+         s_turn.mp3_ended = true;   /* decode() drains the rest, then finishes */
++#if CONFIG_MUSE_SPEAK_REPLIES
++        ESP_LOGI(TAG, "speech: %u bytes", (unsigned)s_speak_bytes);
++    } else if (s_speak_bytes) {
++        ESP_LOGW(TAG, "speech cut short at %u bytes", (unsigned)s_speak_bytes);
++        s_turn.mp3_ended = true;   /* what came plays */
++    } else {
++        ESP_LOGW(TAG, "no speech (HTTP %d): shown instead", s->status);
++        pace_message(i);
++    }
++#else
+     } else {
+         s_turn.msgs[i].tts = TTS_FINISHED;
+         s_turn.tts_msg = -1;
+     }
++#endif
+ }
+ 
+ /* Speaker off: queues the shown message's silence while the reply buffer has room. */
+@@ -2711,6 +2896,17 @@ static void decode(void)
+         pace_silently();
+         return;
+     }
++#if CONFIG_MUSE_SPEAK_REPLIES
++    if (!s_turn.mp3_ended && s_turn.mp3_len <= MP3_HOLD && now_us() - s_speak_rx_us > SPEAK_STALL_US) {
++        ESP_LOGW(TAG, "speech stalled at %u bytes", (unsigned)s_speak_bytes);
++        for (auto &stream : s_streams) {
++            if (stream.kind == K_TTS && stream.msg == s_turn.tts_msg) {
++                send_reset(stream.id);
++            }
++        }
++        s_turn.mp3_ended = true;
++    }
++#endif
+     /*
+      * minimp3 only takes a frame once it can see the next one's header. Given
+      * less, it resets and says to skip all of it, which drops speech and clicks.
+@@ -2760,6 +2956,12 @@ static void decode(void)
+         uint32_t rest = (uint32_t)((uint64_t)s_turn.mp3_len * 8 * MIC_RATE / (s_turn.kbps * 1000));
+         m.pcm_frames = s_turn.pcm_out - m.pcm_start + rest;
+     }
++#if CONFIG_MUSE_SPEAK_REPLIES
++    if (s_turn.mp3_ended && !s_turn.mp3_len && s_turn.pcm_out == m.pcm_start) {
++        pace_message(s_turn.tts_msg);   /* no audio in it: the captions still get their time */
++        return;
++    }
++#endif
+     if (s_turn.mp3_ended && !s_turn.mp3_len) {
+         m.pcm_end = s_turn.pcm_out;
+         m.pcm_frames = s_turn.pcm_out - m.pcm_start;
+@@ -2896,6 +3098,16 @@ static void stream_data(stream_t *s, ConstByteSpan data)
+             tts_data(data.data(), data.size());
+         }
+         break;
++#if CONFIG_MUSE_SPEAK_REPLIES
++    case K_SPEAK_TEST:
++        if (!s->len) {
++            ESP_LOGI(TAG, "speak test: HTTP %d, first audio after %lld ms: %02x %02x %02x %02x", s->status,
++                     (long long)(now_us() - s_speak_rx_us) / 1000, data.data()[0], data.size() > 1 ? data.data()[1] : 0,
++                     data.size() > 2 ? data.data()[2] : 0, data.size() > 3 ? data.data()[3] : 0);
++        }
++        s->len += data.size();   /* counted, not kept */
++        break;
++#endif
+ #if CONFIG_MUSE_REALTIME_VOICE
+     case K_CALL:
+     case K_END_CALL:
+@@ -2934,6 +3146,14 @@ static bool stream_end(stream_t *s, bool ok)
+     case K_TTS:
+         tts_end(s, ok);
+         break;
++#if CONFIG_MUSE_SPEAK_REPLIES
++    case K_SPEAK_TEST:
++        ESP_LOGI(TAG, "speak test: %s, HTTP %d, %u bytes in %lld ms", ok ? "ok" : "failed", s->status,
++                 (unsigned)s->len, (long long)(now_us() - s_speak_rx_us) / 1000);
++        s->len = 0;
++        close_stream(s);
++        break;
++#endif
+     case K_OPTION_STATE: {
+         s->line[s->len] = '\0';
+         cJSON *response = cJSON_Parse(s->line);
+@@ -3135,6 +3355,14 @@ static void handle(const cmd_t &cmd)
+             s_turn.end_requested = true;
+         }
+         break;
++#if CONFIG_MUSE_SPEAK_REPLIES
++    case CMD_SPEAK_TEST:
++        if (s_turn.phase != P_IDLE || !ensure_connected() || !speak_open(K_SPEAK_TEST, cmd.text, 1024)) {
++            ESP_LOGW(TAG, "speak test: busy or not connected");
++        }
++        free(cmd.text);
++        break;
++#endif
+     case CMD_CANCEL:
+         if (cmd.gen == s_turn.gen && !s_turn.text && s_turn.phase != P_IDLE) {
+             ESP_LOGI(TAG, "turn cancelled");
+@@ -3526,6 +3754,16 @@ extern "C" void muse_session_call_wake(void)
+ }
+ #endif
+ 
++#if CONFIG_MUSE_SPEAK_REPLIES
++extern "C" void muse_hatch_speak_test(const char *text)
++{
++    cmd_t cmd{ CMD_SPEAK_TEST, 0, strdup(text) };
++    if (!cmd.text || !s_cmds || xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
++        free(cmd.text);
++    }
++}
++#endif
++
+ extern "C" void muse_hatch_text_turn(char *text)
+ {
+     cmd_t cmd{ CMD_TEXT, 0, text };
 diff --git a/esp32/components/muse/muse_input.c b/esp32/components/muse/muse_input.c
-index 951b8b3..74a8469 100644
+index 951b8b3..db69ef8 100644
 --- a/esp32/components/muse/muse_input.c
 +++ b/esp32/components/muse/muse_input.c
 @@ -72,6 +72,14 @@
@@ -902,10 +1299,16 @@ index 951b8b3..74a8469 100644
      if (!strncmp(line, "spk.dsp", 7)) {
          float v[4];
          muse_spk_dsp_cfg_t c;
-@@ -2681,6 +2739,39 @@ static bool console_command(char *line, bool whole)
+@@ -2681,6 +2739,45 @@ static bool console_command(char *line, bool whole)
          }
          return true;
      }
++#if CONFIG_MUSE_SPEAK_REPLIES
++    if (!strncmp(line, "speak.test ", 11)) {   /* does Muse speak TEXT for us? logs the answer, plays nothing */
++        muse_hatch_speak_test(line + 11);
++        return true;
++    }
++#endif
 +#if CONFIG_MUSE_GROVE_CAMERA
 +    if (!strcmp(line, "photo")) {   /* as blue pressed twice: a photo to Muse */
 +        muse_voice_request_photo();

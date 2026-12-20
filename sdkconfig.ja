@@ -26,3 +26,6 @@ CONFIG_MUSE_PHOTO_NOTES=y
 
 # つながっていないときに撮った写真を本体（files 領域、20〜45枚）に保存し、つながったら古い順に送る
 CONFIG_MUSE_PHOTO_QUEUE=y
+
+# スピーカーがオンのとき、返事を Muse の声で読み上げる（/api/gadget/voice/speak）。使えなければ今までどおり字幕だけ。
+CONFIG_MUSE_SPEAK_REPLIES=y
