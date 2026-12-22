@@ -12,3 +12,7 @@ muse_app_reply.md
 .DS_Store
 # Separate clone of the reference guide
 m5stack-stopwatch-muse-guide/
+# Personal avatar (not published)
+avatar_*.png
+muse_pixel*.c
+touch_look_preview.png
